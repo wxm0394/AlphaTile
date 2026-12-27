@@ -443,3 +443,7 @@ class DeviceController:
     def tap(self, x: int | float, y: int | float) -> None:
         """Simulate a short tap through the uiautomator2 input driver."""
         self.d.click(int(x), int(y))
+
+    def press_back(self) -> None:
+        """Simulate pressing the Android system Back key via uiautomator2."""
+        self.d.press("back")

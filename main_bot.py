@@ -1,14 +1,13 @@
 """Main bot loop for automated match-three gameplay.
 
-Integrates DeviceController, VisionEngine, and LogicSolver into a complete
-auto-play system with unified configuration, state validation, randomization,
-and safe shutdown.
+Integrates DeviceController, VisionEngine, LogicSolver, FrameStabilizer,
+UiDetector, VlmFallbackClient, SafetyGuard, and GameStateMachine into a
+complete auto-play system with safe shutdown.
 """
 
 from __future__ import annotations
 
 import argparse
-import random
 import time
 import traceback
 from pathlib import Path
@@ -16,25 +15,20 @@ from typing import TYPE_CHECKING, Any
 
 from config_loader import load_config, normalize_config
 from device_controller import DeviceController
+from frame_stabilizer import FrameStabilizer
 from logic_solver import LogicSolver
+from safety_guard import SafetyGuard
+from state_machine import BotState, GameStateMachine
+from ui_detector import UiDetector
 from vision_engine import VisionEngine
+from vlm_fallback import VlmFallbackClient
 
 if TYPE_CHECKING:
     import numpy as np
 
 
-def random_range(min_val: float, max_val: float) -> float:
-    """Return a random float in [min_val, max_val]."""
-    return random.uniform(min_val, max_val)
-
-
-def random_int(min_val: int, max_val: int) -> int:
-    """Return a random integer in [min_val, max_val]."""
-    return random.randint(min_val, max_val)
-
-
 class BotLoop:
-    """Main auto-play loop for match-three game."""
+    """Main auto-play loop for match-three game backed by GameStateMachine."""
 
     def __init__(
         self,
@@ -44,13 +38,15 @@ class BotLoop:
         controller: Any | None = None,
         vision: VisionEngine | None = None,
         solver: LogicSolver | None = None,
+        stabilizer: FrameStabilizer | None = None,
+        ui_detector: UiDetector | None = None,
+        vlm_client: VlmFallbackClient | None = None,
+        safety_guard: SafetyGuard | None = None,
         load_templates: bool = True,
     ) -> None:
         raw_cfg = config if config is not None else load_config(config_path)
         self.config = normalize_config(raw_cfg)
-        self.timing = self.config["timing"]
 
-        # Initialize components (allow DI for offline testing)
         self.controller = controller if controller is not None else DeviceController(self.config)
         self.vision = vision if vision is not None else VisionEngine(self.config)
         self.solver = (
@@ -59,163 +55,46 @@ class BotLoop:
             else LogicSolver(allow_swap_empty=self.config["solver"]["allow_swap_empty"])
         )
 
-        # Load template library for tile classification
         if load_templates:
-            template_dir = self.config["templates"]["dir"]
-            self.vision.load_templates(template_dir)
+            self.vision.load_templates(self.config["templates"]["dir"])
 
-        # Timing parameters
-        self.swipe_duration_range = self.timing["swipe_duration_range_ms"]
-        self.coordinate_jitter = self.timing["coordinate_jitter_px"]
-        self.post_swipe_wait = self.timing["post_swipe_wait_sec"]
-        self.dead_board_wait = self.timing["dead_board_wait_sec"]
-        self.invalid_board_wait = self.timing["invalid_board_wait_sec"]
-        self.min_valid_ratio = self.timing["min_valid_tile_ratio"]
-
-        # Debug output
-        self.debug_enabled = self.config["debug"]["enabled"]
-        self.debug_dir = Path(self.config["debug"]["save_dir"])
-        if self.debug_enabled:
-            self.debug_dir.mkdir(parents=True, exist_ok=True)
-
-        # Statistics
-        self.stats = {
-            "total_frames": 0,
-            "valid_frames": 0,
-            "invalid_frames": 0,
-            "dead_frames": 0,
-            "moves_executed": 0,
-            "start_time": 0.0,
-        }
-
-        # Banned moves: short-term memory to prevent dead-loop on same invalid swap
-        self.banned_moves: set[tuple[tuple[int, int], tuple[int, int]]] = set()
-        self.last_matrix_hash: str | None = None
-        self.last_move: tuple[tuple[int, int], tuple[int, int]] | None = None
-
-    def _save_hallucination_debug(self, frame: np.ndarray, matrix: list[list[int]]) -> None:
-        if not self.debug_enabled:
-            return
-        self.vision.save_debug_image(frame, matrix, self.debug_dir / "hallucination_check.png")
-
-    def _get_valid_tile_ratio(self, matrix: list[list[int]]) -> float:
-        """Calculate the ratio of non-zero tiles in the matrix."""
-        if not matrix or not matrix[0]:
-            return 0.0
-        total = len(matrix) * len(matrix[0])
-        valid = sum(1 for row in matrix for cell in row if cell != 0)
-        return valid / total
-
-    def _apply_jitter(self, x: int, y: int) -> tuple[int, int]:
-        """Add random jitter to coordinates to simulate human input."""
-        jitter = self.coordinate_jitter
-        dx = random_int(-jitter, jitter)
-        dy = random_int(-jitter, jitter)
-        return x + dx, y + dy
-
-    def _execute_move(self, move: tuple[tuple[int, int], tuple[int, int]]) -> None:
-        """Execute a move with randomized timing and coordinates."""
-        (r1, c1), (r2, c2) = move
-
-        x1, y1 = self.vision.grid_to_screen(r1, c1)
-        x2, y2 = self.vision.grid_to_screen(r2, c2)
-
-        x1, y1 = self._apply_jitter(x1, y1)
-        x2, y2 = self._apply_jitter(x2, y2)
-
-        duration = random_int(self.swipe_duration_range[0], self.swipe_duration_range[1])
-        self.controller.swipe(x1, y1, x2, y2, duration)
-
-        print(
-            f"[Action] Swipe ({x1}, {y1}) -> ({x2}, {y2}), "
-            f"duration={duration}ms, wait={self.post_swipe_wait[0]:.1f}s-{self.post_swipe_wait[1]:.1f}s"
+        self.fsm = GameStateMachine(
+            config=self.config,
+            controller=self.controller,
+            vision=self.vision,
+            solver=self.solver,
+            stabilizer=stabilizer,
+            ui_detector=ui_detector,
+            vlm_client=vlm_client,
+            safety_guard=safety_guard,
         )
 
-        wait_time = random_range(self.post_swipe_wait[0], self.post_swipe_wait[1])
-        if wait_time > 0:
-            time.sleep(wait_time)
+    @property
+    def stats(self) -> dict[str, Any]:
+        return self.fsm.stats
 
-        self.stats["moves_executed"] += 1
+    @property
+    def banned_moves(self) -> set[tuple[tuple[int, int], tuple[int, int]]]:
+        return self.fsm.banned_moves
 
-    def _process_frame(self, frame: np.ndarray) -> None:
-        """Process a single frame: extract board, predict, find move, execute."""
-        self.stats["total_frames"] += 1
+    @property
+    def last_move(self) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        return self.fsm.last_move
 
-        board = self.vision.extract_board(frame)
-        tiles = self.vision.split_grid(board)
-        matrix = self.vision.predict_board(tiles)
+    @property
+    def state(self) -> BotState:
+        return self.fsm.state
 
-        valid_ratio = self._get_valid_tile_ratio(matrix)
-        if valid_ratio < self.min_valid_ratio:
-            self.stats["invalid_frames"] += 1
-            print(f"[State] Invalid board: {valid_ratio:.1%} valid tiles, waiting...")
-            if self.invalid_board_wait > 0:
-                time.sleep(self.invalid_board_wait)
-            return
-
-        self.stats["valid_frames"] += 1
-
-        # Compare with the previous board observation to identify rejected moves.
-        matrix_hash = str(tuple(tuple(row) for row in matrix))
-        if self.last_matrix_hash is not None:
-            if matrix_hash == self.last_matrix_hash and self.last_move is not None:
-                if self.last_move not in self.banned_moves:
-                    self.banned_moves.add(self.last_move)
-                    print(f"[Banned] Move {self.last_move} left the board unchanged; banning it")
-                    self._save_hallucination_debug(frame, matrix)
-            elif matrix_hash != self.last_matrix_hash:
-                if self.banned_moves:
-                    print(
-                        f"[State] Board changed; clearing {len(self.banned_moves)} banned move(s)"
-                    )
-                self.banned_moves.clear()
-        self.last_matrix_hash = matrix_hash
-
-        # Find the best unbanned move
-        move = self.solver.find_best_move(matrix, self.banned_moves)
-
-        if move is None and self.banned_moves:
-            print(
-                f"[Banned] All legal moves exhausted ({len(self.banned_moves)} banned); "
-                "clearing blacklist"
-            )
-            self._save_hallucination_debug(frame, matrix)
-            self.banned_moves.clear()
-            rows = len(matrix)
-            cols = len(matrix[0]) if rows else 0
-            adjacent_moves = [
-                ((r, c), (nr, nc))
-                for r in range(rows)
-                for c in range(cols)
-                for nr, nc in ((r, c + 1), (r + 1, c))
-                if nr < rows and nc < cols
-            ]
-            if adjacent_moves:
-                move = random.choice(adjacent_moves)
-                print(f"[Trying next] Random adjacent swap to break stalemate: {move}")
-            else:
-                print("[State] Board too small for a fallback adjacent swipe")
-                if self.dead_board_wait > 0:
-                    time.sleep(self.dead_board_wait)
-                return
-
-        if move is None:
-            self.stats["dead_frames"] += 1
-            print("[State] No valid moves found (dead board), waiting...")
-            if self.dead_board_wait > 0:
-                time.sleep(self.dead_board_wait)
-            return
-
-        self.last_move = move
-        self._execute_move(move)
+    def _process_frame(self, frame: np.ndarray, now: float | None = None) -> BotState:
+        return self.fsm.step(frame, now=now)
 
     def run(self, fps: float = 10.0, backend: str | None = None) -> None:
-        """Run the main bot loop until interrupted."""
+        """Run the main bot loop until interrupted or paused by escalation."""
         if fps <= 0:
             raise ValueError("fps must be greater than zero")
 
         print("=" * 60)
-        print("Starting automated match-three bot loop")
+        print("Starting automated match-three bot loop (Phase 5 FSM)")
         print("=" * 60)
 
         self.stats["start_time"] = time.time()
@@ -223,11 +102,14 @@ class BotLoop:
         try:
             target_backend = backend or self.config["device"]["stream_backend"]
             print(
-                f"[System] Starting video stream (backend={target_backend}, fps={fps:g}) "
-                "and entering main loop (Ctrl+C to stop)..."
+                f"[System] Starting video stream (backend={target_backend}, fps={fps:g}, "
+                f"stabilizer={self.fsm.stabilizer.enabled}, vlm={self.fsm.vlm_client.enabled})..."
             )
             for frame in self.controller.iter_video_frames(fps=fps, backend=backend):
-                self._process_frame(frame)
+                state = self._process_frame(frame)
+                if state == BotState.PAUSED:
+                    print("[System] FSM entered PAUSED state; stopping loop safely.")
+                    break
         except KeyboardInterrupt:
             print("\n[System] Interrupted by user, shutting down...")
         except Exception as e:
@@ -248,11 +130,16 @@ class BotLoop:
         elapsed = time.time() - self.stats["start_time"] if self.stats["start_time"] else 0.0
         total = max(self.stats["total_frames"], 1)
         print("\nStatistics:")
+        print(f"  Final state: {self.state.value}")
         print(f"  Total frames processed: {self.stats['total_frames']}")
+        print(f"  Settling wait frames: {self.stats['settled_wait_frames']}")
         print(f"  Valid frames: {self.stats['valid_frames']} ({self.stats['valid_frames']/total*100:.1f}%)")
         print(f"  Invalid frames: {self.stats['invalid_frames']} ({self.stats['invalid_frames']/total*100:.1f}%)")
         print(f"  Dead frames: {self.stats['dead_frames']} ({self.stats['dead_frames']/total*100:.1f}%)")
         print(f"  Moves executed: {self.stats['moves_executed']}")
+        print(f"  UI actions executed: {self.stats['ui_actions_executed']}")
+        print(f"  VLM fallback calls: {self.stats['vlm_calls']}")
+        print(f"  Safety guard blocks: {self.stats['safety_blocks']}")
         print(f"  Runtime: {elapsed:.1f}s")
         print(f"  Moves per second: {self.stats['moves_executed']/max(elapsed, 0.1):.1f}")
         print("\n[System] Bot stopped gracefully")
@@ -261,7 +148,7 @@ class BotLoop:
 def main() -> None:
     """Entry point for the bot."""
     parser = argparse.ArgumentParser(
-        description="Automated match-three game bot with Scrcpy/ADB dual-backend streaming"
+        description="Automated match-three game bot with Phase 5 FSM & VLM fallback"
     )
     parser.add_argument(
         "--config",
@@ -282,13 +169,28 @@ def main() -> None:
         default=None,
         help="Override device.stream_backend from config.json",
     )
+    parser.add_argument(
+        "--vlm",
+        action="store_true",
+        help="Force-enable System-2 VLM fallback for this run",
+    )
+    parser.add_argument(
+        "--no-stabilizer",
+        action="store_true",
+        help="Disable FrameStabilizer settling gate and use fixed post_swipe_wait",
+    )
 
     args = parser.parse_args()
     if args.fps <= 0:
         parser.error("--fps must be greater than zero")
 
     try:
-        bot = BotLoop(config_path=args.config)
+        cfg = load_config(args.config)
+        if args.vlm:
+            cfg["vlm"]["enabled"] = True
+        if args.no_stabilizer:
+            cfg["stabilizer"]["enabled"] = False
+        bot = BotLoop(config=cfg)
         bot.run(fps=args.fps, backend=args.backend)
     except Exception as e:
         print(f"[Fatal] Failed to start bot: {e}")

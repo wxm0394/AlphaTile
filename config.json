@@ -34,6 +34,50 @@
     "_注释": "默认禁止与 0（空位/障碍/未识别块）交换，避免无效滑动。"
   },
 
+  "stabilizer": {
+    "enabled": true,
+    "mad_threshold": 3.0,
+    "required_stable_frames": 2,
+    "max_settle_sec": 4.0,
+    "_注释": "滑动/点击后通过棋盘 ROI 连续帧差分检测动画静止，替代死等 sleep。"
+  },
+
+  "ui": {
+    "template_dir": "templates/ui",
+    "template_threshold": 0.80,
+    "template_scales": [0.9, 1.0, 1.1],
+    "button_priority": ["close", "skip", "continue", "next_level", "start", "restart", "claim", "ok"],
+    "ocr_enabled": true,
+    "ocr_keywords": ["跳过", "关闭", "继续", "下一关", "开始游戏", "再来一局", "重新开始", "领取", "确定"],
+    "ocr_min_score": 0.60
+  },
+
+  "vlm": {
+    "enabled": false,
+    "base_url": "",
+    "model": "",
+    "api_key": "",
+    "api_key_env": "ALPHATILE_VLM_API_KEY",
+    "timeout_sec": 15.0,
+    "cooldown_sec": 5.0,
+    "max_calls_per_hour": 60,
+    "max_image_side": 720,
+    "jpeg_quality": 75,
+    "_注释": "System-2 兜底：兼容 OpenAI Vision 接口（Gemini/Qwen-VL/豆包/本地 UI-TARS），开启需设 enabled=true 并配置 base_url 与 model。"
+  },
+
+  "safety": {
+    "blocked_keywords": ["支付", "购买", "充值", "元", "￥", "¥", "开通", "续费", "钻石", "微信支付", "支付宝", "立即付款", "确认支付", "月卡", "首充"],
+    "safe_dismiss_keywords": ["关闭", "取消", "跳过", "暂不", "返回", "close", "cancel", "skip"],
+    "min_vlm_confidence": 0.70
+  },
+
+  "fsm": {
+    "vlm_trigger_invalid_frames": 3,
+    "max_ui_retries": 5,
+    "pause_on_escalation": true
+  },
+
   "timing": {
     "swipe_duration_ms": 120,
     "swipe_duration_jitter_ms": [40, 160],

@@ -18,6 +18,8 @@ class MockController:
         self.received_fps: float | None = None
         self.received_backend: str | None = None
         self.swipes: list[tuple[int, int, int, int, int]] = []
+        self.taps: list[tuple[int, int]] = []
+        self.backs: int = 0
         self.stopped = False
 
     def iter_video_frames(
@@ -34,6 +36,12 @@ class MockController:
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: int = 120) -> None:
         self.swipes.append((x1, y1, x2, y2, duration))
+
+    def tap(self, x: int, y: int) -> None:
+        self.taps.append((x, y))
+
+    def press_back(self) -> None:
+        self.backs += 1
 
 
 class MockVision:
@@ -71,10 +79,12 @@ def test_bot_loop_propagates_fps_and_bans_unchanged_moves(tmp_path: Path) -> Non
     ]
     frames = [np.zeros((10, 10, 3), dtype=np.uint8) for _ in range(2)]
     controller = MockController(frames)
-    vision = MockVision([board, board])  # unchanged on frame 2 -> ban first move
+    vision = MockVision([board, board])
 
     bot = BotLoop(
         config={
+            "stabilizer": {"enabled": False},
+            "ui": {"ocr_enabled": False},
             "timing": {
                 "coordinate_jitter_px": 0,
                 "post_swipe_wait_sec": [0.0, 0.0],
@@ -96,9 +106,7 @@ def test_bot_loop_propagates_fps_and_bans_unchanged_moves(tmp_path: Path) -> Non
     assert controller.stopped is True
     assert bot.stats["moves_executed"] == 2
     assert ((3, 2), (3, 3)) in bot.banned_moves
-    # Second move should have pivoted to row 0
     assert bot.last_move == ((0, 2), (0, 3))
-    # Debug image path respects debug.save_dir
     assert vision.debug_saves == [tmp_path / "dbg" / "hallucination_check.png"]
 
 
@@ -115,6 +123,8 @@ def test_bot_loop_respects_debug_disabled(tmp_path: Path) -> None:
 
     bot = BotLoop(
         config={
+            "stabilizer": {"enabled": False},
+            "ui": {"ocr_enabled": False},
             "timing": {
                 "coordinate_jitter_px": 0,
                 "post_swipe_wait_sec": [0.0, 0.0],

@@ -1,8 +1,8 @@
 """Unified configuration loader and validator for AlphaTile.
 
-Normalizes legacy keys (e.g. ``templates.match_threshold``) into a consistent
-schema shared across DeviceController, VisionEngine, LogicSolver, auto_setup,
-and main_bot.
+Normalizes legacy keys (e.g. ``templates.match_threshold``) and Phase 5
+settings (stabilizer, UI detector, VLM fallback, safety guard, FSM) into a
+consistent schema shared across all modules.
 """
 
 from __future__ import annotations
@@ -11,6 +11,9 @@ import copy
 import json
 from pathlib import Path
 from typing import Any
+
+from safety_guard import DEFAULT_BLOCKED_KEYWORDS, DEFAULT_SAFE_DISMISS_KEYWORDS
+from ui_detector import DEFAULT_BUTTON_PRIORITY, DEFAULT_OCR_KEYWORDS
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "device": {
@@ -35,6 +38,43 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "solver": {
         "allow_swap_empty": False,
+    },
+    "stabilizer": {
+        "enabled": True,
+        "mad_threshold": 3.0,
+        "required_stable_frames": 2,
+        "max_settle_sec": 4.0,
+    },
+    "ui": {
+        "template_dir": "templates/ui",
+        "template_threshold": 0.80,
+        "template_scales": [0.9, 1.0, 1.1],
+        "button_priority": list(DEFAULT_BUTTON_PRIORITY),
+        "ocr_enabled": True,
+        "ocr_keywords": list(DEFAULT_OCR_KEYWORDS),
+        "ocr_min_score": 0.60,
+    },
+    "vlm": {
+        "enabled": False,
+        "base_url": "",
+        "model": "",
+        "api_key": "",
+        "api_key_env": "ALPHATILE_VLM_API_KEY",
+        "timeout_sec": 15.0,
+        "cooldown_sec": 5.0,
+        "max_calls_per_hour": 60,
+        "max_image_side": 720,
+        "jpeg_quality": 75,
+    },
+    "safety": {
+        "blocked_keywords": list(DEFAULT_BLOCKED_KEYWORDS),
+        "safe_dismiss_keywords": list(DEFAULT_SAFE_DISMISS_KEYWORDS),
+        "min_vlm_confidence": 0.70,
+    },
+    "fsm": {
+        "vlm_trigger_invalid_frames": 3,
+        "max_ui_retries": 5,
+        "pause_on_escalation": True,
     },
     "timing": {
         "swipe_duration_ms": 120,
@@ -159,7 +199,7 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         "board_bottom_right": bottom_right,
     }
 
-    # Vision + Templates (unify match_threshold across legacy templates.* and vision.*)
+    # Vision + Templates
     raw_vision = raw.get("vision", {})
     raw_templates = raw.get("templates", {})
     if "match_threshold" in raw_vision:
@@ -198,6 +238,98 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     cfg["solver"] = {
         "allow_swap_empty": bool(
             raw_solver.get("allow_swap_empty", cfg["solver"]["allow_swap_empty"])
+        ),
+    }
+
+    # Stabilizer
+    raw_stab = raw.get("stabilizer", {})
+    mad_threshold = float(raw_stab.get("mad_threshold", cfg["stabilizer"]["mad_threshold"]))
+    required_stable_frames = int(
+        raw_stab.get("required_stable_frames", cfg["stabilizer"]["required_stable_frames"])
+    )
+    max_settle_sec = float(raw_stab.get("max_settle_sec", cfg["stabilizer"]["max_settle_sec"]))
+    if mad_threshold < 0 or required_stable_frames < 0 or max_settle_sec < 0:
+        raise ValueError("stabilizer parameters must be >= 0")
+    cfg["stabilizer"] = {
+        "enabled": bool(raw_stab.get("enabled", cfg["stabilizer"]["enabled"])),
+        "mad_threshold": mad_threshold,
+        "required_stable_frames": required_stable_frames,
+        "max_settle_sec": max_settle_sec,
+    }
+
+    # UI detector
+    raw_ui = raw.get("ui", {})
+    template_threshold = float(
+        raw_ui.get("template_threshold", cfg["ui"]["template_threshold"])
+    )
+    ocr_min_score = float(raw_ui.get("ocr_min_score", cfg["ui"]["ocr_min_score"]))
+    if not (0.0 <= template_threshold <= 1.0) or not (0.0 <= ocr_min_score <= 1.0):
+        raise ValueError("ui thresholds must be in [0, 1]")
+    scales = [float(s) for s in raw_ui.get("template_scales", cfg["ui"]["template_scales"])]
+    if not scales or any(s <= 0 for s in scales):
+        raise ValueError("ui.template_scales must contain positive floats")
+    cfg["ui"] = {
+        "template_dir": str(raw_ui.get("template_dir", cfg["ui"]["template_dir"])),
+        "template_threshold": template_threshold,
+        "template_scales": scales,
+        "button_priority": [
+            str(x) for x in raw_ui.get("button_priority", cfg["ui"]["button_priority"])
+        ],
+        "ocr_enabled": bool(raw_ui.get("ocr_enabled", cfg["ui"]["ocr_enabled"])),
+        "ocr_keywords": [str(x) for x in raw_ui.get("ocr_keywords", cfg["ui"]["ocr_keywords"])],
+        "ocr_min_score": ocr_min_score,
+    }
+
+    # VLM fallback
+    raw_vlm = raw.get("vlm", {})
+    cfg["vlm"] = {
+        "enabled": bool(raw_vlm.get("enabled", cfg["vlm"]["enabled"])),
+        "base_url": str(raw_vlm.get("base_url", cfg["vlm"]["base_url"])).strip(),
+        "model": str(raw_vlm.get("model", cfg["vlm"]["model"])).strip(),
+        "api_key": str(raw_vlm.get("api_key", cfg["vlm"]["api_key"])).strip(),
+        "api_key_env": str(raw_vlm.get("api_key_env", cfg["vlm"]["api_key_env"])).strip(),
+        "timeout_sec": float(raw_vlm.get("timeout_sec", cfg["vlm"]["timeout_sec"])),
+        "cooldown_sec": float(raw_vlm.get("cooldown_sec", cfg["vlm"]["cooldown_sec"])),
+        "max_calls_per_hour": int(
+            raw_vlm.get("max_calls_per_hour", cfg["vlm"]["max_calls_per_hour"])
+        ),
+        "max_image_side": int(raw_vlm.get("max_image_side", cfg["vlm"]["max_image_side"])),
+        "jpeg_quality": int(raw_vlm.get("jpeg_quality", cfg["vlm"]["jpeg_quality"])),
+    }
+
+    # Safety guard
+    raw_safety = raw.get("safety", {})
+    min_vlm_conf = float(
+        raw_safety.get("min_vlm_confidence", cfg["safety"]["min_vlm_confidence"])
+    )
+    if not (0.0 <= min_vlm_conf <= 1.0):
+        raise ValueError("safety.min_vlm_confidence must be in [0, 1]")
+    cfg["safety"] = {
+        "blocked_keywords": [
+            str(x) for x in raw_safety.get("blocked_keywords", cfg["safety"]["blocked_keywords"])
+        ],
+        "safe_dismiss_keywords": [
+            str(x)
+            for x in raw_safety.get(
+                "safe_dismiss_keywords", cfg["safety"]["safe_dismiss_keywords"]
+            )
+        ],
+        "min_vlm_confidence": min_vlm_conf,
+    }
+
+    # FSM
+    raw_fsm = raw.get("fsm", {})
+    vlm_trigger = int(
+        raw_fsm.get("vlm_trigger_invalid_frames", cfg["fsm"]["vlm_trigger_invalid_frames"])
+    )
+    max_retries = int(raw_fsm.get("max_ui_retries", cfg["fsm"]["max_ui_retries"]))
+    if vlm_trigger < 1 or max_retries < 1:
+        raise ValueError("fsm thresholds must be >= 1")
+    cfg["fsm"] = {
+        "vlm_trigger_invalid_frames": vlm_trigger,
+        "max_ui_retries": max_retries,
+        "pause_on_escalation": bool(
+            raw_fsm.get("pause_on_escalation", cfg["fsm"]["pause_on_escalation"])
         ),
     }
 
