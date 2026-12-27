@@ -42,6 +42,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "solver": {
         "allow_swap_empty": False,
+        "search_depth": 2,
+        "cascade_weight": 1.25,
+        "ply2_discount": 0.50,
+        "max_cascade_depth": 4,
+        "ply2_top_k": 12,
     },
     "stabilizer": {
         "enabled": True,
@@ -262,10 +267,30 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
 
     # Solver
     raw_solver = raw.get("solver", {})
+    search_depth = int(raw_solver.get("search_depth", cfg["solver"]["search_depth"]))
+    if search_depth not in (1, 2):
+        raise ValueError(f"solver.search_depth must be 1 or 2, got {search_depth}")
+    cascade_weight = float(raw_solver.get("cascade_weight", cfg["solver"]["cascade_weight"]))
+    if cascade_weight < 0:
+        raise ValueError("solver.cascade_weight must be >= 0")
+    ply2_discount = float(raw_solver.get("ply2_discount", cfg["solver"]["ply2_discount"]))
+    if not (0.0 <= ply2_discount <= 1.0):
+        raise ValueError("solver.ply2_discount must be in [0, 1]")
+    max_cascade_depth = int(
+        raw_solver.get("max_cascade_depth", cfg["solver"]["max_cascade_depth"])
+    )
+    ply2_top_k = int(raw_solver.get("ply2_top_k", cfg["solver"]["ply2_top_k"]))
+    if max_cascade_depth < 0 or ply2_top_k < 0:
+        raise ValueError("solver.max_cascade_depth and ply2_top_k must be >= 0")
     cfg["solver"] = {
         "allow_swap_empty": bool(
             raw_solver.get("allow_swap_empty", cfg["solver"]["allow_swap_empty"])
         ),
+        "search_depth": search_depth,
+        "cascade_weight": cascade_weight,
+        "ply2_discount": ply2_discount,
+        "max_cascade_depth": max_cascade_depth,
+        "ply2_top_k": ply2_top_k,
     }
 
     # Stabilizer

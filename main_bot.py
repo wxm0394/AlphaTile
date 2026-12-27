@@ -49,10 +49,18 @@ class BotLoop:
 
         self.controller = controller if controller is not None else DeviceController(self.config)
         self.vision = vision if vision is not None else VisionEngine(self.config)
+        solver_cfg = self.config["solver"]
         self.solver = (
             solver
             if solver is not None
-            else LogicSolver(allow_swap_empty=self.config["solver"]["allow_swap_empty"])
+            else LogicSolver(
+                allow_swap_empty=solver_cfg["allow_swap_empty"],
+                search_depth=solver_cfg["search_depth"],
+                cascade_weight=solver_cfg["cascade_weight"],
+                ply2_discount=solver_cfg["ply2_discount"],
+                max_cascade_depth=solver_cfg["max_cascade_depth"],
+                ply2_top_k=solver_cfg["ply2_top_k"],
+            )
         )
 
         if load_templates:

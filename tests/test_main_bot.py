@@ -95,7 +95,7 @@ def test_bot_loop_propagates_fps_and_bans_unchanged_moves(tmp_path: Path) -> Non
         },
         controller=controller,
         vision=vision,  # type: ignore[arg-type]
-        solver=LogicSolver(),
+        solver=LogicSolver(search_depth=1),
         load_templates=False,
     )
 

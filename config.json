@@ -35,7 +35,12 @@
 
   "solver": {
     "allow_swap_empty": false,
-    "_注释": "默认禁止与 0（空位/障碍/未识别块）交换，避免无效滑动。"
+    "search_depth": 2,
+    "cascade_weight": 1.25,
+    "ply2_discount": 0.50,
+    "max_cascade_depth": 4,
+    "ply2_top_k": 12,
+    "_注释": "search_depth=2 开启 2-ply 重力下落前瞻与自然连消预判打分；设为 1 可切回纯单步启发式。"
   },
 
   "stabilizer": {

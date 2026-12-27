@@ -105,7 +105,7 @@ def test_banned_moves_are_skipped() -> None:
         [4, 5, 6, 3],
         [2, 2, 3, 2],
     ]
-    solver = LogicSolver()
+    solver = LogicSolver(search_depth=1)
     best = solver.find_best_move(board)
     assert best == ((3, 2), (3, 3))
     second = solver.find_best_move(board, banned_moves={best})
