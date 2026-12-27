@@ -1,10 +1,12 @@
-"""Pure-Python match-three move search and scoring with connected-component heuristics."""
+"""Pure-Python match-three move search and scoring with special-tile & obstacle support."""
 
 from __future__ import annotations
 
 from typing import Sequence
 
 import numpy as np
+
+from tile_classifier import is_obstacle, is_rainbow, is_special, tile_color
 
 Board = Sequence[Sequence[int]]
 Move = tuple[tuple[int, int], tuple[int, int]]
@@ -13,12 +15,20 @@ Move = tuple[tuple[int, int], tuple[int, int]]
 class LogicSolver:
     """Find the highest-scoring adjacent swap using connected-component heuristics.
 
-    Scoring system (evaluated strictly on matches triggered by the swapped cells):
-    - 5+ straight line match: +1000 points
-    - T-shape / L-shape (intersecting horizontal & vertical runs >= 3): +500 points (once per component)
-    - 4-match (straight line special): +300 points
-    - Normal 3-match: +100 points
-    - Bottom-heavy weight: row_index * 10 per unique matched cell (deduplicated across intersections)
+    Supports normal tiles (1..6), colored special tiles (11..16 line, 21..26 bomb),
+    rainbow wildcard tiles (30), and immovable obstacles (>=90).
+
+    Scoring system:
+    - Rainbow + Rainbow swap: +3000
+    - Rainbow + Line/Bomb special swap: +2200
+    - Special + Special swap: +1600
+    - Rainbow + Normal tile swap: +1200
+    - 5+ straight line match: +1000
+    - T-shape / L-shape (intersecting horizontal & vertical runs >= 3): +500 (once per component)
+    - 4-match: +300
+    - Normal 3-match: +100
+    - Bonus for triggering a colored special tile inside a normal match: +250 per special
+    - Bottom-heavy weight: row_index * 10 per unique matched cell
     """
 
     def __init__(self, allow_swap_empty: bool = False) -> None:
@@ -51,26 +61,23 @@ class LogicSolver:
     ) -> list[dict]:
         """Find connected same-color match components on the board.
 
-        Horizontal and vertical runs of length >= 3 that share a cell are merged
-        into a single component so T/L intersections are scored once and their
-        shared cells are never double-weighted.
-
-        When ``required_cells`` is provided, only components containing at least
-        one cell from ``required_cells`` are returned.
+        Colored special tiles (11..16, 21..26) share color with their base
+        tile (1..6). Obstacles (>=90), empty (0), and rainbow (30) do not form
+        standard color runs.
         """
         rows, cols = board.shape
         runs: list[dict] = []
 
-        # Horizontal runs
+        # Horizontal runs by base color
         for r in range(rows):
             c = 0
             while c < cols:
-                value = int(board[r, c])
-                if value == 0:
+                color = tile_color(int(board[r, c]))
+                if color == 0:
                     c += 1
                     continue
                 start_c = c
-                while c < cols and int(board[r, c]) == value:
+                while c < cols and tile_color(int(board[r, c])) == color:
                     c += 1
                 length = c - start_c
                 if length >= 3:
@@ -79,20 +86,20 @@ class LogicSolver:
                             "cells": {(r, x) for x in range(start_c, c)},
                             "length": length,
                             "orientation": "h",
-                            "value": value,
+                            "color": color,
                         }
                     )
 
-        # Vertical runs
+        # Vertical runs by base color
         for c in range(cols):
             r = 0
             while r < rows:
-                value = int(board[r, c])
-                if value == 0:
+                color = tile_color(int(board[r, c]))
+                if color == 0:
                     r += 1
                     continue
                 start_r = r
-                while r < rows and int(board[r, c]) == value:
+                while r < rows and tile_color(int(board[r, c])) == color:
                     r += 1
                 length = r - start_r
                 if length >= 3:
@@ -101,14 +108,13 @@ class LogicSolver:
                             "cells": {(y, c) for y in range(start_r, r)},
                             "length": length,
                             "orientation": "v",
-                            "value": value,
+                            "color": color,
                         }
                     )
 
         if not runs:
             return []
 
-        # Merge runs that share at least one cell (same cell implies same tile value)
         n = len(runs)
         parent = list(range(n))
 
@@ -198,22 +204,44 @@ class LogicSolver:
             return 100
         return 0
 
+    @staticmethod
+    def _special_combo_score(val1: int, val2: int, r1: int, r2: int) -> int:
+        """Return direct combo score when swapping special tiles (no 3-match needed)."""
+        if is_rainbow(val1) and is_rainbow(val2):
+            return 3000 + (r1 + r2) * 10
+        if (is_rainbow(val1) and is_special(val2)) or (is_rainbow(val2) and is_special(val1)):
+            return 2200 + (r1 + r2) * 10
+        if is_special(val1) and is_special(val2):
+            return 1600 + (r1 + r2) * 10
+        if (is_rainbow(val1) and tile_color(val2) > 0) or (
+            is_rainbow(val2) and tile_color(val1) > 0
+        ):
+            return 1200 + (r1 + r2) * 10
+        return 0
+
     @classmethod
-    def _calculate_total_score(cls, components: list[dict]) -> int:
-        """Calculate total score including deduplicated bottom-heavy cell weight."""
+    def _calculate_total_score(cls, board: np.ndarray, components: list[dict]) -> int:
+        """Calculate total score including deduplicated bottom-heavy & special trigger bonus."""
         total_score = sum(comp["score"] for comp in components)
         unique_cells: set[tuple[int, int]] = set()
         for comp in components:
             unique_cells.update(comp["cells"])
-        total_score += sum(r * 10 for r, _ in unique_cells)
+        for r, c in unique_cells:
+            total_score += r * 10
+            if is_special(int(board[r, c])):
+                total_score += 250
         return total_score
 
     @classmethod
     def _simulate_and_score(cls, board: np.ndarray, move: Move) -> int:
-        """Simulate a swap and return the heuristic score for matches triggered by it."""
+        """Simulate a swap and return the heuristic score for matches/combos triggered by it."""
         (r1, c1), (r2, c2) = move
+        v1, v2 = int(board[r1, c1]), int(board[r2, c2])
 
-        # Perform swap
+        combo_score = cls._special_combo_score(v1, v2, r1, r2)
+        if combo_score > 0:
+            return combo_score
+
         board[r1, c1], board[r2, c2] = board[r2, c2], board[r1, c1]
         try:
             components = cls._find_match_components(
@@ -221,16 +249,18 @@ class LogicSolver:
             )
             if not components:
                 return 0
-            return cls._calculate_total_score(components)
+            return cls._calculate_total_score(board, components)
         finally:
-            # Always restore board state
             board[r1, c1], board[r2, c2] = board[r2, c2], board[r1, c1]
 
     def _is_legal_swap(self, val1: int, val2: int) -> bool:
         """Return True if swapping two cells with values val1 and val2 is permitted."""
-        if val1 == val2:
+        if is_obstacle(val1) or is_obstacle(val2):
             return False
         if not self.allow_swap_empty and (val1 == 0 or val2 == 0):
+            return False
+        # Two special tiles of the same type/color CAN be swapped to trigger a combo
+        if val1 == val2 and not is_special(val1):
             return False
         return True
 

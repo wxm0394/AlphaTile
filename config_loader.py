@@ -35,6 +35,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "vision": {
         "match_threshold": 0.60,
         "center_crop_ratio": 0.60,
+        "classifier_backend": "auto",
+        "onnx_model_path": "models/tile_classifier.onnx",
+        "onnx_labels_path": "",
+        "onnx_confidence_threshold": 0.75,
     },
     "solver": {
         "allow_swap_empty": False,
@@ -104,6 +108,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
 VALID_SCREENSHOT_METHODS = {"exec_out", "adbutils"}
 VALID_STREAM_BACKENDS = {"auto", "scrcpy", "adb"}
+VALID_CLASSIFIER_BACKENDS = {"auto", "hsv", "onnx"}
 
 
 def _validate_pair(
@@ -219,9 +224,31 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
             f"vision.center_crop_ratio must be in (0, 1], got {center_crop_ratio}"
         )
 
+    classifier_backend = str(
+        raw_vision.get("classifier_backend", cfg["vision"]["classifier_backend"])
+    ).strip().lower()
+    if classifier_backend not in VALID_CLASSIFIER_BACKENDS:
+        raise ValueError(
+            f"vision.classifier_backend must be one of {sorted(VALID_CLASSIFIER_BACKENDS)}, "
+            f"got {classifier_backend!r}"
+        )
+    onnx_conf = float(
+        raw_vision.get("onnx_confidence_threshold", cfg["vision"]["onnx_confidence_threshold"])
+    )
+    if not (0.0 <= onnx_conf <= 1.0):
+        raise ValueError(f"vision.onnx_confidence_threshold must be in [0, 1], got {onnx_conf}")
+
     cfg["vision"] = {
         "match_threshold": match_threshold,
         "center_crop_ratio": center_crop_ratio,
+        "classifier_backend": classifier_backend,
+        "onnx_model_path": str(
+            raw_vision.get("onnx_model_path", cfg["vision"]["onnx_model_path"])
+        ).strip(),
+        "onnx_labels_path": str(
+            raw_vision.get("onnx_labels_path", cfg["vision"]["onnx_labels_path"])
+        ).strip(),
+        "onnx_confidence_threshold": onnx_conf,
     }
 
     buttons = dict(cfg["templates"]["buttons"])

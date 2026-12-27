@@ -1,4 +1,4 @@
-"""Board ROI extraction, grid geometry, and template-based tile classification."""
+"""Board ROI extraction, grid geometry, and pluggable tile classification (HSV / ONNX)."""
 
 from __future__ import annotations
 
@@ -9,18 +9,70 @@ import cv2
 import numpy as np
 
 from config_loader import normalize_config
+from tile_classifier import (
+    HsvTemplateClassifier,
+    OnnxTileClassifier,
+    TileClassifier,
+    center_crop,
+    compute_hsv_hist,
+    tile_label_name,
+)
 
 
 class VisionEngine:
     """Crop and split a configured rectangular board from OpenCV BGR frames,
-    and classify tiles using HSV histogram template matching.
+    and classify tiles via either HSV histogram templates or an ONNX model.
     """
 
-    def __init__(self, config: dict[str, Any]) -> None:
-        self._template_histograms: dict[int, list[np.ndarray]] = {}
+    def __init__(
+        self,
+        config: dict[str, Any],
+        *,
+        classifier: TileClassifier | None = None,
+    ) -> None:
         self._match_threshold: float = 0.6
         self._center_ratio: float = 0.6
+        self._classifier_backend: str = "auto"
+        self._onnx_model_path: str = "models/tile_classifier.onnx"
+        self._onnx_labels_path: str = ""
+        self._onnx_confidence_threshold: float = 0.75
+        self._custom_classifier: TileClassifier | None = classifier
+        self._classifier: TileClassifier = HsvTemplateClassifier()
         self.update_config(config)
+
+    def _build_classifier(self) -> TileClassifier:
+        if self._custom_classifier is not None:
+            return self._custom_classifier
+
+        backend = self._classifier_backend
+        model_path = Path(self._onnx_model_path) if self._onnx_model_path else None
+
+        if backend == "onnx":
+            if model_path is None:
+                raise ValueError("vision.onnx_model_path must be set when classifier_backend='onnx'")
+            return OnnxTileClassifier(
+                model_path=model_path,
+                labels_path=self._onnx_labels_path or None,
+                confidence_threshold=self._onnx_confidence_threshold,
+            )
+
+        if backend == "auto" and model_path is not None and model_path.is_file():
+            try:
+                return OnnxTileClassifier(
+                    model_path=model_path,
+                    labels_path=self._onnx_labels_path or None,
+                    confidence_threshold=self._onnx_confidence_threshold,
+                )
+            except Exception as exc:
+                print(
+                    f"[VisionEngine] Failed to load ONNX model ({exc}); "
+                    "falling back to HSV template classifier."
+                )
+
+        return HsvTemplateClassifier(
+            match_threshold=self._match_threshold,
+            center_crop_ratio=self._center_ratio,
+        )
 
     def update_config(self, config: dict[str, Any]) -> None:
         """Replace configuration, validating board geometry and vision settings."""
@@ -31,14 +83,40 @@ class VisionEngine:
         self.rows = int(board["grid_rows"])
         self.cols = int(board["grid_cols"])
 
-        # Pre-compute cell dimensions for fast coordinate mapping
         self._cell_width = (self.bottom_right[0] - self.top_left[0]) / self.cols
         self._cell_height = (self.bottom_right[1] - self.top_left[1]) / self.rows
 
-        # Unified vision parameters (already reconciled with legacy templates.match_threshold)
         vision_cfg = normalized["vision"]
         self._match_threshold = float(vision_cfg["match_threshold"])
         self._center_ratio = float(vision_cfg["center_crop_ratio"])
+        self._classifier_backend = str(vision_cfg["classifier_backend"])
+        self._onnx_model_path = str(vision_cfg["onnx_model_path"])
+        self._onnx_labels_path = str(vision_cfg["onnx_labels_path"])
+        self._onnx_confidence_threshold = float(vision_cfg["onnx_confidence_threshold"])
+
+        # Preserve already-loaded HSV histograms if staying on HSV backend
+        prev_hists = (
+            self._classifier.template_histograms
+            if isinstance(self._classifier, HsvTemplateClassifier)
+            else {}
+        )
+        self._classifier = self._build_classifier()
+        if isinstance(self._classifier, HsvTemplateClassifier) and prev_hists:
+            self._classifier.template_histograms = prev_hists
+
+    @property
+    def classifier(self) -> TileClassifier:
+        return self._classifier
+
+    @property
+    def active_classifier_backend(self) -> str:
+        return self._classifier.backend_name
+
+    @property
+    def _template_histograms(self) -> dict[int, list[np.ndarray]]:
+        if isinstance(self._classifier, HsvTemplateClassifier):
+            return self._classifier.template_histograms
+        return {}
 
     @property
     def match_threshold(self) -> float:
@@ -109,104 +187,28 @@ class VisionEngine:
         ]
 
     # ---------------------------------------------------------------------
-    # Template loading and classification
+    # Template loading & classification delegation
     # ---------------------------------------------------------------------
 
     @staticmethod
     def _center_crop(image: np.ndarray, ratio: float) -> np.ndarray:
-        """Return the central ``ratio`` portion of an image (e.g., 0.6 = 60%)."""
-        if image.ndim < 2:
-            raise ValueError(f"Expected an image, got shape {image.shape}")
-        h, w = image.shape[:2]
-        if ratio <= 0 or ratio > 1:
-            raise ValueError("center_crop_ratio must be in (0, 1]")
-        ch = max(1, int(h * ratio))
-        cw = max(1, int(w * ratio))
-        y1 = (h - ch) // 2
-        x1 = (w - cw) // 2
-        return image[y1 : y1 + ch, x1 : x1 + cw]
+        return center_crop(image, ratio)
 
     @staticmethod
     def _compute_hist(image: np.ndarray) -> np.ndarray:
-        """Compute a normalized 2D HSV histogram (H x S) for a BGR image."""
-        if image.ndim != 3 or image.shape[2] != 3:
-            raise ValueError(f"Expected BGR image, got shape {image.shape}")
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-        hist = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256])
-        cv2.normalize(hist, hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
-        return hist.flatten()
+        return compute_hsv_hist(image)
 
     def load_templates(self, template_dir: str | Path = "templates") -> None:
-        """Load template images from subdirectories named by integer class ID."""
-        path = Path(template_dir)
-        if not path.is_dir():
-            raise FileNotFoundError(f"Template directory not found: {path}")
-
-        self._template_histograms.clear()
-
-        for class_dir in sorted(
-            path.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 999
-        ):
-            if not class_dir.is_dir():
-                continue
-            try:
-                class_id = int(class_dir.name)
-            except ValueError:
-                print(f"[VisionEngine] Skipping non-numeric template folder: {class_dir.name}")
-                continue
-
-            histograms: list[np.ndarray] = []
-            for img_path in sorted(class_dir.glob("*.png")):
-                img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
-                if img is None:
-                    print(f"[VisionEngine] Failed to read: {img_path}")
-                    continue
-                cropped = self._center_crop(img, self._center_ratio)
-                hist = self._compute_hist(cropped)
-                histograms.append(hist)
-
-            if histograms:
-                self._template_histograms[class_id] = histograms
-                print(f"[VisionEngine] Loaded {len(histograms)} templates for class {class_id}")
-            else:
-                print(f"[VisionEngine] No valid images in {class_dir}")
-
-        if not self._template_histograms:
-            print("[VisionEngine] WARNING: No templates loaded. predict_board will return all zeros.")
+        """Load HSV templates when using the HSV backend (no-op for ONNX backend)."""
+        if isinstance(self._classifier, HsvTemplateClassifier):
+            self._classifier.load_templates(template_dir)
 
     def predict_board(self, tiles: list[list[np.ndarray]]) -> list[list[int]]:
-        """Classify each tile against loaded templates, returning a matrix of class IDs.
-
-        Returns 0 for tiles that don't match any template above the threshold.
-        """
-        if not self._template_histograms:
-            return [[0 for _ in row] for row in tiles]
-
-        result: list[list[int]] = []
-        for row in tiles:
-            result_row: list[int] = []
-            for tile in row:
-                cropped = self._center_crop(tile, self._center_ratio)
-                tile_hist = self._compute_hist(cropped)
-
-                best_id = 0
-                best_score = -1.0
-                for class_id, templates in self._template_histograms.items():
-                    for tmpl_hist in templates:
-                        score = cv2.compareHist(tile_hist, tmpl_hist, cv2.HISTCMP_CORREL)
-                        if score > best_score:
-                            best_score = score
-                            best_id = class_id
-
-                if best_score >= self._match_threshold:
-                    result_row.append(best_id)
-                else:
-                    result_row.append(0)
-            result.append(result_row)
-        return result
+        """Classify each tile using the active pluggable backend (HSV or ONNX)."""
+        return self._classifier.predict_board(tiles)
 
     def draw_board_matrix(self, frame: np.ndarray, matrix: list[list[int]]) -> np.ndarray:
-        """Overlay the predicted class IDs on the grid cells in the frame."""
+        """Overlay the predicted semantic class labels on the grid cells."""
         if frame.ndim != 3 or frame.shape[2] < 3:
             raise ValueError(f"Expected a color BGR frame, got shape {frame.shape}")
         output = frame.copy()
@@ -219,7 +221,7 @@ class VisionEngine:
             for col_idx, val in enumerate(row):
                 cx = int(x1 + (col_idx + 0.5) * cell_w)
                 cy = int(y1 + (row_idx + 0.5) * cell_h)
-                text = str(val)
+                text = tile_label_name(val)
                 font = cv2.FONT_HERSHEY_SIMPLEX
                 font_scale = 0.5
                 thickness = 1
@@ -262,7 +264,7 @@ class VisionEngine:
         matrix: list[list[int]],
         output_path: str | Path = "debug_output/hallucination_check.png",
     ) -> None:
-        """Save a debug image showing the predicted class IDs overlaid on the grid."""
+        """Save a debug image showing predicted semantic labels overlaid on the grid."""
         if frame.ndim != 3 or frame.shape[2] < 3:
             raise ValueError(f"Expected a color BGR frame, got shape {frame.shape}")
 
@@ -282,14 +284,14 @@ class VisionEngine:
         cell_h = (y2 - y1) / self.rows
         red = (0, 0, 255)
         font = cv2.FONT_HERSHEY_SIMPLEX
-        font_scale = 1.2
-        thickness = 3
+        font_scale = 1.0
+        thickness = 2
 
         for row_idx, row in enumerate(matrix):
             for col_idx, val in enumerate(row):
                 cx = int(x1 + (col_idx + 0.5) * cell_w)
                 cy = int(y1 + (row_idx + 0.5) * cell_h)
-                text = str(val)
+                text = tile_label_name(val)
                 (tw, th), _ = cv2.getTextSize(text, font, font_scale, thickness)
                 cv2.putText(
                     output,

@@ -26,7 +26,11 @@
   "vision": {
     "match_threshold": 0.60,
     "center_crop_ratio": 0.60,
-    "_注释": "VisionEngine 与 auto_setup 统一读取此处的阈值和中心裁剪比例，避开格子边框高光。"
+    "classifier_backend": "auto",
+    "onnx_model_path": "models/tile_classifier.onnx",
+    "onnx_labels_path": "",
+    "onnx_confidence_threshold": 0.75,
+    "_注释": "classifier_backend 可选 auto | hsv | onnx。auto 在模型文件存在时启用 ONNX 批量推理（支持特效块/障碍物），否则回退 HSV 直方图。"
   },
 
   "solver": {
