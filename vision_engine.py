@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
+
+from config_loader import normalize_config
 
 
 class VisionEngine:
@@ -16,40 +17,36 @@ class VisionEngine:
     """
 
     def __init__(self, config: dict[str, Any]) -> None:
-        self._templates: dict[int, list[np.ndarray]] = {}
         self._template_histograms: dict[int, list[np.ndarray]] = {}
         self._match_threshold: float = 0.6
         self._center_ratio: float = 0.6
         self.update_config(config)
 
     def update_config(self, config: dict[str, Any]) -> None:
-        """Replace configuration, validating board geometry before use."""
-        board = config.get("board", {})
-        self.top_left = self._point(board.get("board_top_left", [40, 620]), "board_top_left")
-        self.bottom_right = self._point(
-            board.get("board_bottom_right", [1040, 1820]), "board_bottom_right"
-        )
-        self.rows = int(board.get("grid_rows", 9))
-        self.cols = int(board.get("grid_cols", 9))
-        if self.rows <= 0 or self.cols <= 0:
-            raise ValueError("grid_rows and grid_cols must be positive integers")
-        if self.bottom_right[0] <= self.top_left[0] or self.bottom_right[1] <= self.top_left[1]:
-            raise ValueError("board_bottom_right must be right and below board_top_left")
+        """Replace configuration, validating board geometry and vision settings."""
+        normalized = normalize_config(config)
+        board = normalized["board"]
+        self.top_left = (board["board_top_left"][0], board["board_top_left"][1])
+        self.bottom_right = (board["board_bottom_right"][0], board["board_bottom_right"][1])
+        self.rows = int(board["grid_rows"])
+        self.cols = int(board["grid_cols"])
 
         # Pre-compute cell dimensions for fast coordinate mapping
         self._cell_width = (self.bottom_right[0] - self.top_left[0]) / self.cols
         self._cell_height = (self.bottom_right[1] - self.top_left[1]) / self.rows
 
-        # Optional vision-specific config
-        vision_cfg = config.get("vision", {})
-        self._match_threshold = float(vision_cfg.get("match_threshold", 0.6))
-        self._center_ratio = float(vision_cfg.get("center_crop_ratio", 0.6))
+        # Unified vision parameters (already reconciled with legacy templates.match_threshold)
+        vision_cfg = normalized["vision"]
+        self._match_threshold = float(vision_cfg["match_threshold"])
+        self._center_ratio = float(vision_cfg["center_crop_ratio"])
 
-    @staticmethod
-    def _point(value: Any, name: str) -> tuple[int, int]:
-        if not isinstance(value, (list, tuple)) or len(value) != 2:
-            raise ValueError(f"{name} must be a two-element [x, y] coordinate")
-        return int(value[0]), int(value[1])
+    @property
+    def match_threshold(self) -> float:
+        return self._match_threshold
+
+    @property
+    def center_ratio(self) -> float:
+        return self._center_ratio
 
     def _clamped_roi(self, frame: np.ndarray) -> tuple[int, int, int, int]:
         if frame.ndim < 2:
@@ -103,7 +100,9 @@ class VisionEngine:
         y_edges = [(row * height) // self.rows for row in range(self.rows + 1)]
         return [
             [
-                board_image[y_edges[row] : y_edges[row + 1], x_edges[col] : x_edges[col + 1]].copy()
+                board_image[
+                    y_edges[row] : y_edges[row + 1], x_edges[col] : x_edges[col + 1]
+                ].copy()
                 for col in range(self.cols)
             ]
             for row in range(self.rows)
@@ -121,8 +120,8 @@ class VisionEngine:
         h, w = image.shape[:2]
         if ratio <= 0 or ratio > 1:
             raise ValueError("center_crop_ratio must be in (0, 1]")
-        ch = int(h * ratio)
-        cw = int(w * ratio)
+        ch = max(1, int(h * ratio))
+        cw = max(1, int(w * ratio))
         y1 = (h - ch) // 2
         x1 = (w - cw) // 2
         return image[y1 : y1 + ch, x1 : x1 + cw]
@@ -138,28 +137,16 @@ class VisionEngine:
         return hist.flatten()
 
     def load_templates(self, template_dir: str | Path = "templates") -> None:
-        """Load template images from subdirectories named by integer class ID.
-
-        Directory structure:
-            templates/
-                1/
-                    tile_a.png
-                    tile_b.png
-                2/
-                    tile_c.png
-                ...
-
-        For each template image, the central ``center_crop_ratio`` region is
-        extracted and its HSV histogram is cached for fast matching.
-        """
+        """Load template images from subdirectories named by integer class ID."""
         path = Path(template_dir)
         if not path.is_dir():
             raise FileNotFoundError(f"Template directory not found: {path}")
 
-        self._templates.clear()
         self._template_histograms.clear()
 
-        for class_dir in sorted(path.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 999):
+        for class_dir in sorted(
+            path.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 999
+        ):
             if not class_dir.is_dir():
                 continue
             try:
@@ -169,7 +156,7 @@ class VisionEngine:
                 continue
 
             histograms: list[np.ndarray] = []
-            for img_path in class_dir.glob("*.png"):
+            for img_path in sorted(class_dir.glob("*.png")):
                 img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
                 if img is None:
                     print(f"[VisionEngine] Failed to read: {img_path}")
@@ -260,11 +247,7 @@ class VisionEngine:
         return output
 
     def grid_to_screen(self, row: int, col: int) -> tuple[int, int]:
-        """Convert grid (row, col) to physical screen pixel coordinates (X, Y).
-
-        Returns the center point of the specified cell.
-        Raises ValueError if row/col are out of bounds.
-        """
+        """Convert grid (row, col) to physical screen pixel coordinates (X, Y)."""
         if not (0 <= row < self.rows and 0 <= col < self.cols):
             raise ValueError(
                 f"Grid coordinates ({row}, {col}) out of bounds for {self.rows}x{self.cols} board"
@@ -279,18 +262,13 @@ class VisionEngine:
         matrix: list[list[int]],
         output_path: str | Path = "debug_output/hallucination_check.png",
     ) -> None:
-        """Save a debug image showing the predicted class IDs overlaid on the grid.
-
-        Draws green grid lines over the board ROI and writes the predicted class
-        number (1-6, or 0 for unrecognized) in large red text at each cell centre.
-        """
+        """Save a debug image showing the predicted class IDs overlaid on the grid."""
         if frame.ndim != 3 or frame.shape[2] < 3:
             raise ValueError(f"Expected a color BGR frame, got shape {frame.shape}")
 
         output = frame.copy()
         x1, y1, x2, y2 = self._clamped_roi(frame)
 
-        # Draw green grid lines
         green = (0, 255, 0)
         cv2.rectangle(output, (x1, y1), (x2 - 1, y2 - 1), green, 2)
         for col in range(1, self.cols):
@@ -300,7 +278,6 @@ class VisionEngine:
             y = y1 + (row * (y2 - y1)) // self.rows
             cv2.line(output, (x1, y), (x2 - 1, y), green, 1)
 
-        # Draw predicted class IDs in red at each cell centre
         cell_w = (x2 - x1) / self.cols
         cell_h = (y2 - y1) / self.rows
         red = (0, 0, 255)
@@ -314,7 +291,6 @@ class VisionEngine:
                 cy = int(y1 + (row_idx + 0.5) * cell_h)
                 text = str(val)
                 (tw, th), _ = cv2.getTextSize(text, font, font_scale, thickness)
-                # Black outline for readability, then red text on top
                 cv2.putText(
                     output,
                     text,

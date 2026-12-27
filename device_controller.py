@@ -1,4 +1,4 @@
-"""ADB device control and Scrcpy video streaming.
+"""ADB device control and dual-backend video streaming (Scrcpy + ADB screencap fallback).
 
 Communication only: connect to Android, capture/stream frames, and send input.
 Board recognition and game logic live elsewhere.
@@ -6,25 +6,187 @@ Board recognition and game logic live elsewhere.
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Protocol
 
 import cv2
 import numpy as np
-import uiautomator2 as u2
-from adbutils import AdbClient, AdbError
+
+from config_loader import load_config, normalize_config
+
+__all__ = [
+    "FrameSource",
+    "ScrcpyFrameSource",
+    "AdbScreencapFrameSource",
+    "DeviceController",
+    "load_config",
+]
 
 
-def load_config(config_path: str | Path = "config.json") -> dict[str, Any]:
-    """Read config.json. The path is relative to the current working directory."""
-    path = Path(config_path)
-    with path.open("r", encoding="utf-8") as f:
-        return json.load(f)
+class FrameSource(Protocol):
+    """Protocol for frame streaming backends."""
+
+    def start(self, fps: float = 10.0) -> None: ...
+    def iter_frames(self, fps: float = 10.0) -> Iterator[np.ndarray]: ...
+    def stop(self) -> None: ...
+
+
+class AdbScreencapFrameSource:
+    """Rate-limited frame stream backed by repeated ADB screenshots.
+
+    Requires no ``pyscrcpy`` installation and works cleanly alongside
+    ``adbutils>=2.8.0``.
+    """
+
+    def __init__(self, capture_fn: Callable[[], np.ndarray]) -> None:
+        self._capture_fn = capture_fn
+        self._stop_event = threading.Event()
+        self._running = False
+
+    def start(self, fps: float = 10.0) -> None:
+        if fps <= 0:
+            raise ValueError("fps must be greater than zero")
+        self._stop_event.clear()
+        self._running = True
+
+    def iter_frames(self, fps: float = 10.0) -> Iterator[np.ndarray]:
+        self.start(fps=fps)
+        interval = 1.0 / float(fps)
+        try:
+            while not self._stop_event.is_set():
+                started = time.monotonic()
+                frame = self._capture_fn()
+                if frame is not None:
+                    yield frame
+                elapsed = time.monotonic() - started
+                remaining = interval - elapsed
+                if remaining > 0:
+                    self._stop_event.wait(timeout=remaining)
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        self._running = False
+        self._stop_event.set()
+
+
+class ScrcpyFrameSource:
+    """High-FPS frame stream backed by ``pyscrcpy``."""
+
+    def __init__(self, device: Any) -> None:
+        self._device = device
+        self._scrcpy_client: Any | None = None
+        self._scrcpy_worker: threading.Thread | None = None
+        self._frame_condition = threading.Condition()
+        self._latest_frame: np.ndarray | None = None
+        self._frame_sequence = 0
+        self._last_frame_time = 0.0
+        self._frame_interval = 0.1
+
+    @property
+    def active_client(self) -> Any | None:
+        return self._scrcpy_client
+
+    def start(self, fps: float = 10.0) -> None:
+        if fps <= 0:
+            raise ValueError("fps must be greater than zero")
+        if self._scrcpy_client is not None:
+            raise RuntimeError("The Scrcpy stream is already running.")
+
+        try:
+            import pyscrcpy
+        except ImportError as exc:
+            raise ImportError(
+                "Scrcpy streaming dependency (pyscrcpy) is not installed."
+            ) from exc
+
+        self._frame_interval = 1.0 / float(fps)
+        self._last_frame_time = 0.0
+        self._latest_frame = None
+        self._frame_sequence = 0
+        client = pyscrcpy.Client(device=self._device, max_fps=max(1, int(fps)))
+
+        def on_frame(_client: Any, frame: np.ndarray | None) -> None:
+            if frame is None:
+                return
+            now = time.monotonic()
+            with self._frame_condition:
+                if now - self._last_frame_time < self._frame_interval:
+                    return
+                image = np.asarray(frame)
+                if image.ndim == 2:
+                    image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+                elif image.ndim == 3 and image.shape[2] == 4:
+                    image = cv2.cvtColor(image, cv2.COLOR_RGBA2BGR)
+                elif image.ndim != 3 or image.shape[2] != 3:
+                    return
+                self._latest_frame = np.ascontiguousarray(image.copy())
+                self._last_frame_time = now
+                self._frame_sequence += 1
+                self._frame_condition.notify_all()
+
+        client.on_frame(on_frame)
+        self._scrcpy_client = client
+        try:
+            self._scrcpy_worker = threading.Thread(
+                target=client.start, kwargs={"threaded": True}, daemon=True
+            )
+            self._scrcpy_worker.start()
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if client.alive:
+                    break
+                if not self._scrcpy_worker.is_alive():
+                    raise RuntimeError(
+                        "Scrcpy client stopped before the video stream started."
+                    )
+                time.sleep(0.01)
+            else:
+                client.stop()
+                self._scrcpy_worker.join(timeout=2.0)
+                raise TimeoutError("Timed out while starting the Scrcpy video stream.")
+        except Exception:
+            self._scrcpy_client = None
+            raise
+
+    def iter_frames(self, fps: float = 10.0) -> Iterator[np.ndarray]:
+        self.start(fps=fps)
+        last_sequence = 0
+        try:
+            while self._scrcpy_client is not None:
+                with self._frame_condition:
+                    self._frame_condition.wait_for(
+                        lambda: self._frame_sequence != last_sequence
+                        or self._scrcpy_client is None,
+                        timeout=1.0,
+                    )
+                    if self._scrcpy_client is None:
+                        break
+                    if self._frame_sequence == last_sequence:
+                        continue
+                    last_sequence = self._frame_sequence
+                    frame = self._latest_frame
+                if frame is not None:
+                    yield frame
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        client = self._scrcpy_client
+        if client is None:
+            return
+        self._scrcpy_client = None
+        with self._frame_condition:
+            self._frame_condition.notify_all()
+        client.stop()
+        worker = self._scrcpy_worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=3.0)
+        self._scrcpy_worker = None
 
 
 class DeviceController:
@@ -34,33 +196,64 @@ class DeviceController:
         self,
         config: dict[str, Any] | None = None,
         config_path: str | Path = "config.json",
+        *,
+        adb_client: Any | None = None,
+        device: Any | None = None,
+        u2_device: Any | None = None,
     ) -> None:
-        self.config = config if config is not None else load_config(config_path)
-        device_cfg = self.config.get("device", {})
-        self.serial: str = str(device_cfg.get("serial") or "").strip()
-        self.adb_path: str = str(device_cfg.get("adb_path") or "adb")
-        self.screenshot_method: str = str(
-            device_cfg.get("screenshot_method") or "exec_out"
-        )
+        raw_cfg = config if config is not None else load_config(config_path)
+        self.config = normalize_config(raw_cfg)
+        device_cfg = self.config["device"]
+        self.serial: str = device_cfg["serial"]
+        self.adb_path: str = device_cfg["adb_path"]
+        self.screenshot_method: str = device_cfg["screenshot_method"]
+        self.stream_backend: str = device_cfg["stream_backend"]
 
-        self.client = AdbClient(host="127.0.0.1", port=5037)
-        self.device = self._pick_device()
-        self.serial = self.device.serial
-        self.d = u2.connect(self.serial)
+        if device is not None:
+            self.client = adb_client
+            self.device = device
+        else:
+            if adb_client is None:
+                try:
+                    from adbutils import AdbClient
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "adbutils is required to connect to an Android device. "
+                        "Install dependencies with `pip install -r requirements.txt`."
+                    ) from exc
+                self.client = AdbClient(host="127.0.0.1", port=5037)
+            else:
+                self.client = adb_client
+            self.device = self._pick_device()
+
+        self.serial = getattr(self.device, "serial", self.serial)
+
+        if u2_device is not None:
+            self.d = u2_device
+        else:
+            try:
+                import uiautomator2 as u2
+            except ImportError as exc:
+                raise RuntimeError(
+                    "uiautomator2 is required for touch input. "
+                    "Install dependencies with `pip install -r requirements.txt`."
+                ) from exc
+            self.d = u2.connect(self.serial)
+
         self.screen_width, self.screen_height = self._read_screen_size()
 
-        self._scrcpy_client: Any | None = None
-        self._frame_condition = threading.Condition()
-        self._latest_frame: np.ndarray | None = None
-        self._frame_sequence = 0
-        self._last_frame_time = 0.0
-        self._frame_interval = 0.1
+        self._active_source: FrameSource | None = None
+        self._active_backend: str | None = None
 
-    def _pick_device(self):
+    @property
+    def active_backend(self) -> str | None:
+        return self._active_backend
+
+    def _pick_device(self) -> Any:
         """Select by configured serial, or use the only online device."""
         try:
             devices = self.client.device_list()
-        except AdbError as exc:
+        except Exception as exc:
             raise RuntimeError(
                 "Cannot connect to the ADB server. Start adb and enable USB or TCP/IP debugging."
             ) from exc
@@ -89,23 +282,21 @@ class DeviceController:
 
     def _adb_base_cmd(self) -> list[str]:
         cmd = [self.adb_path]
-        if self.device.serial:
-            cmd.extend(["-s", self.device.serial])
+        if self.serial:
+            cmd.extend(["-s", self.serial])
         return cmd
 
     def _read_screen_size(self) -> tuple[int, int]:
         """Read the device resolution, falling back to config.screen."""
-        screen_cfg = self.config.get("screen", {})
-        fallback = (
-            int(screen_cfg.get("width", 1080)),
-            int(screen_cfg.get("height", 2400)),
-        )
+        screen_cfg = self.config["screen"]
+        fallback = (int(screen_cfg["width"]), int(screen_cfg["height"]))
         try:
             raw = self.device.shell("wm size")
-        except AdbError:
+        except Exception:
             return fallback
 
-        # Prefer override size when both physical and override sizes are present.
+        if not isinstance(raw, str):
+            return fallback
         override = re.search(r"Override size:\s*(\d+)x(\d+)", raw)
         physical = re.search(r"Physical size:\s*(\d+)x(\d+)", raw)
         match = override or physical
@@ -120,7 +311,6 @@ class DeviceController:
         try:
             return self._screenshot_via_exec_out()
         except RuntimeError:
-            # Some older devices truncate exec-out binary data; fall back to adbutils.
             return self._screenshot_via_adbutils()
 
     def _screenshot_via_exec_out(self) -> np.ndarray:
@@ -147,114 +337,93 @@ class DeviceController:
             return cv2.cvtColor(rgb, cv2.COLOR_RGBA2BGR)
         return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
-    def start_video_stream(self, fps: float = 10.0) -> None:
-        """Start Scrcpy decoding in a worker thread.
+    def _build_frame_source(self, backend: str | None = None) -> tuple[str, FrameSource]:
+        chosen = (backend or self.stream_backend or "auto").strip().lower()
+        if chosen not in {"auto", "scrcpy", "adb"}:
+            raise ValueError(f"Unsupported stream backend: {chosen!r}")
 
-        Incoming frames are rate-limited to at most ``fps`` and retained as BGR
-        uint8 numpy arrays. ``iter_video_frames`` provides a convenient consumer.
-        Scrcpy uses the device selected by the existing local ADB connection, so
-        USB and already-connected TCP/IP ADB devices are both supported.
-        """
+        if chosen == "adb":
+            return "adb", AdbScreencapFrameSource(self.get_screenshot)
+
+        if chosen == "scrcpy":
+            return "scrcpy", ScrcpyFrameSource(self.device)
+
+        # auto: prefer pyscrcpy when available, otherwise fall back to ADB screencap
+        try:
+            import pyscrcpy  # noqa: F401
+        except ImportError:
+            print(
+                "[DeviceController] pyscrcpy not installed; "
+                "falling back to ADB screencap stream."
+            )
+            return "adb", AdbScreencapFrameSource(self.get_screenshot)
+        return "scrcpy", ScrcpyFrameSource(self.device)
+
+    def start_video_stream(self, fps: float = 10.0, backend: str | None = None) -> None:
+        """Start the selected frame stream backend."""
+        if self._active_source is not None:
+            raise RuntimeError("A video stream is already running.")
+        resolved_name, source = self._build_frame_source(backend=backend)
+        try:
+            source.start(fps=fps)
+        except ImportError as exc:
+            if (backend or self.stream_backend) == "auto":
+                print(
+                    "[DeviceController] pyscrcpy unavailable at start; "
+                    "falling back to ADB screencap stream."
+                )
+                resolved_name = "adb"
+                source = AdbScreencapFrameSource(self.get_screenshot)
+                source.start(fps=fps)
+            else:
+                raise RuntimeError(
+                    "Scrcpy streaming dependency is missing. Either install pyscrcpy "
+                    "or set device.stream_backend='adb' (or 'auto') in config.json."
+                ) from exc
+        self._active_source = source
+        self._active_backend = resolved_name
+
+    def iter_video_frames(
+        self,
+        fps: float = 10.0,
+        backend: str | None = None,
+    ) -> Iterator[np.ndarray]:
+        """Yield fresh BGR frames at up to ``fps`` using Scrcpy or ADB fallback."""
         if fps <= 0:
             raise ValueError("fps must be greater than zero")
-        if self._scrcpy_client is not None:
-            raise RuntimeError("The Scrcpy stream is already running.")
+        if self._active_source is not None:
+            raise RuntimeError("A video stream is already running.")
 
+        resolved_name, source = self._build_frame_source(backend=backend)
+        self._active_source = source
+        self._active_backend = resolved_name
         try:
-            import pyscrcpy
+            yield from source.iter_frames(fps=fps)
         except ImportError as exc:
-            raise RuntimeError(
-                "Scrcpy streaming dependency is missing. Install requirements.txt "
-                "inside the active Python environment."
-            ) from exc
-
-        self._frame_interval = 1.0 / float(fps)
-        self._last_frame_time = 0.0
-        self._latest_frame = None
-        self._frame_sequence = 0
-        client = pyscrcpy.Client(device=self.device, max_fps=int(fps))
-
-        def on_frame(client: Any, frame: np.ndarray | None) -> None:
-            if frame is None:
-                return
-            now = time.monotonic()
-            with self._frame_condition:
-                if now - self._last_frame_time < self._frame_interval:
-                    return
-                image = np.asarray(frame)
-                if image.ndim == 2:
-                    image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-                elif image.ndim == 3 and image.shape[2] == 4:
-                    image = cv2.cvtColor(image, cv2.COLOR_RGBA2BGR)
-                elif image.ndim != 3 or image.shape[2] != 3:
-                    return
-                # pyscrcpy's EVENT_FRAME is already BGR for OpenCV consumers.
-                self._latest_frame = np.ascontiguousarray(image.copy())
-                self._last_frame_time = now
-                self._frame_sequence += 1
-                self._frame_condition.notify_all()
-
-        client.on_frame(on_frame)
-        self._scrcpy_client = client
-        try:
-            # pyscrcpy stores its worker thread privately; join it on stop to
-            # avoid orphan decode threads when the preview exits.
-            self._scrcpy_worker = threading.Thread(
-                target=client.start, kwargs={"threaded": True}, daemon=True
-            )
-            self._scrcpy_worker.start()
-            self._scrcpy_ready = threading.Event()
-            deadline = time.monotonic() + 15.0
-            while time.monotonic() < deadline:
-                if client.alive:
-                    break
-                if not self._scrcpy_worker.is_alive():
-                    raise RuntimeError("Scrcpy client stopped before the video stream started.")
-                time.sleep(0.01)
+            if (backend or self.stream_backend) == "auto" and resolved_name == "scrcpy":
+                print(
+                    "[DeviceController] pyscrcpy unavailable; "
+                    "falling back to ADB screencap stream."
+                )
+                fallback = AdbScreencapFrameSource(self.get_screenshot)
+                self._active_source = fallback
+                self._active_backend = "adb"
+                yield from fallback.iter_frames(fps=fps)
             else:
-                client.stop()
-                self._scrcpy_worker.join(timeout=2.0)
-                raise TimeoutError("Timed out while starting the Scrcpy video stream.")
-        except Exception:
-            self._scrcpy_client = None
-            raise
-
-    def iter_video_frames(self, fps: float = 10.0) -> Iterator[np.ndarray]:
-        """Yield fresh BGR frames at up to ``fps`` until the stream is stopped."""
-        self.start_video_stream(fps=fps)
-        last_sequence = 0
-        try:
-            while self._scrcpy_client is not None:
-                with self._frame_condition:
-                    self._frame_condition.wait_for(
-                        lambda: self._frame_sequence != last_sequence
-                        or self._scrcpy_client is None,
-                        timeout=1.0,
-                    )
-                    if self._scrcpy_client is None:
-                        break
-                    if self._frame_sequence == last_sequence:
-                        continue
-                    last_sequence = self._frame_sequence
-                    frame = self._latest_frame
-                if frame is not None:
-                    yield frame
+                raise RuntimeError(
+                    "Scrcpy streaming dependency is missing. Either install pyscrcpy "
+                    "or set device.stream_backend='adb' (or 'auto') in config.json."
+                ) from exc
         finally:
             self.stop_video_stream()
 
     def stop_video_stream(self) -> None:
-        """Stop the Scrcpy worker if it is running."""
-        client = self._scrcpy_client
-        if client is None:
-            return
-        self._scrcpy_client = None
-        with self._frame_condition:
-            self._frame_condition.notify_all()
-        client.stop()
-        worker = getattr(self, "_scrcpy_worker", None)
-        if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=3.0)
-        self._scrcpy_worker = None
+        """Stop whichever frame source is currently active."""
+        source = self._active_source
+        self._active_source = None
+        self._active_backend = None
+        if source is not None:
+            source.stop()
 
     def swipe(
         self,
