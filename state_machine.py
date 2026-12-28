@@ -148,6 +148,7 @@ class GameStateMachine:
             "dead_frames": 0,
             "moves_executed": 0,
             "ui_actions_executed": 0,
+            "ui_tree_hits": 0,
             "vlm_calls": 0,
             "safety_blocks": 0,
             "start_time": 0.0,
@@ -195,6 +196,16 @@ class GameStateMachine:
             if wait_time > 0:
                 time.sleep(wait_time)
 
+    def _detect_l0_ui_tree(self, frame: np.ndarray) -> UiAction | None:
+        """L0 fast path: query Accessibility UI tree when controller supports get_ui_tree()."""
+        if not hasattr(self.controller, "get_ui_tree"):
+            return None
+        try:
+            nodes = self.controller.get_ui_tree()
+        except Exception:
+            return None
+        return self.safety_guard.inspect_ui_tree(nodes, frame.shape)
+
     def _execute_ui_action(
         self,
         action: UiAction,
@@ -222,15 +233,22 @@ class GameStateMachine:
             ty = min(frame.shape[0] - 1, max(0, ty))
             self.controller.tap(tx, ty)
             self.stats["ui_actions_executed"] += 1
+            if action.source == "ui_tree":
+                self.stats["ui_tree_hits"] += 1
             self.recent_actions.append(f"tap:{action.source}:{action.label}@({tx},{ty})")
             print(f"[UI/{action.source}] Tap ({tx}, {ty}) label={action.label!r} ({action.reason})")
             self.stabilizer.arm(now=now)
             return True
 
         if action.action == "back":
+            if action.screen_type in self.safety_guard.blocked_screen_types:
+                self.stats["safety_blocks"] += 1
+                print(f"[SafetyGuard] Intercepted {action.source} ({action.label}): {action.reason}")
             if hasattr(self.controller, "press_back"):
                 self.controller.press_back()
                 self.stats["ui_actions_executed"] += 1
+                if action.source == "ui_tree":
+                    self.stats["ui_tree_hits"] += 1
                 self.recent_actions.append(f"back:{action.source}")
                 print(f"[UI/{action.source}] Press BACK ({action.reason})")
                 self.stabilizer.arm(now=now)
@@ -257,8 +275,10 @@ class GameStateMachine:
         self.stats["invalid_frames"] += 1
         self.invalid_streak += 1
 
-        # L1 Template -> L2 OCR
-        ui_action = self.ui_detector.detect(frame)
+        # L0 Accessibility UI tree -> L1 Template -> L2 OCR
+        ui_action = self._detect_l0_ui_tree(frame)
+        if ui_action is None:
+            ui_action = self.ui_detector.detect(frame)
 
         # L3 VLM fallback when L1/L2 miss and invalid streak crosses threshold
         if ui_action is None and self.invalid_streak >= self.vlm_trigger_invalid_frames:
@@ -375,7 +395,9 @@ class GameStateMachine:
             self._save_debug(frame, matrix, "hallucination_check.png")
 
             # Before blind random swap, check if an overlay/popup is blocking input
-            overlay_action = self.ui_detector.detect(frame)
+            overlay_action = self._detect_l0_ui_tree(frame)
+            if overlay_action is None:
+                overlay_action = self.ui_detector.detect(frame)
             if overlay_action is None:
                 overlay_action = self.vlm_client.decide(
                     frame,
