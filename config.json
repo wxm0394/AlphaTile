@@ -2,11 +2,16 @@
   "_说明": "所有和机型相关的物理坐标与运行时参数统一放在这里。换手机时只改本文件，不要改算法代码。坐标原点是屏幕左上角，单位为像素。",
 
   "device": {
+    "transport": "adb",
+    "phone_ip": "",
+    "http_port": 8765,
+    "http_token": "",
+    "http_timeout_sec": 3.0,
     "serial": "",
     "adb_path": "adb",
     "screenshot_method": "exec_out",
     "stream_backend": "auto",
-    "_注释": "stream_backend 可选 auto | scrcpy | adb。auto 优先使用 pyscrcpy，未安装时自动降级为 ADB screencap 轮询流。"
+    "_注释": "transport 可选 adb | http（无线无障碍 APK 桥接）；adb 模式下 stream_backend 可选 auto | scrcpy | adb。"
   },
 
   "screen": {

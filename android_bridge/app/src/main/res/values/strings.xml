@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AlphaTile Bridge</string>
+    <string name="accessibility_service_label">AlphaTile 无线控制桥</string>
+    <string name="accessibility_service_description">允许 AlphaTile PC 控制端通过局域网执行点击、滑动、返回与界面安全检测。</string>
+</resources>

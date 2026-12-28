@@ -17,6 +17,11 @@ from ui_detector import DEFAULT_BUTTON_PRIORITY, DEFAULT_OCR_KEYWORDS
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "device": {
+        "transport": "adb",
+        "phone_ip": "",
+        "http_port": 8765,
+        "http_token": "",
+        "http_timeout_sec": 3.0,
         "serial": "",
         "adb_path": "adb",
         "screenshot_method": "exec_out",
@@ -111,6 +116,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
+VALID_TRANSPORTS = {"adb", "http"}
 VALID_SCREENSHOT_METHODS = {"exec_out", "adbutils"}
 VALID_STREAM_BACKENDS = {"auto", "scrcpy", "adb"}
 VALID_CLASSIFIER_BACKENDS = {"auto", "hsv", "onnx"}
@@ -171,7 +177,27 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
             f"device.stream_backend must be one of {sorted(VALID_STREAM_BACKENDS)}, "
             f"got {stream_backend!r}"
         )
+    transport = str(
+        raw_device.get("transport", cfg["device"]["transport"])
+    ).strip().lower()
+    if transport not in VALID_TRANSPORTS:
+        raise ValueError(
+            f"device.transport must be one of {sorted(VALID_TRANSPORTS)}, got {transport!r}"
+        )
+    http_port = int(raw_device.get("http_port", cfg["device"]["http_port"]))
+    if not (1 <= http_port <= 65535):
+        raise ValueError(f"device.http_port must be in 1..65535, got {http_port}")
+    http_timeout_sec = float(
+        raw_device.get("http_timeout_sec", cfg["device"]["http_timeout_sec"])
+    )
+    if http_timeout_sec <= 0:
+        raise ValueError(f"device.http_timeout_sec must be > 0, got {http_timeout_sec}")
     cfg["device"] = {
+        "transport": transport,
+        "phone_ip": str(raw_device.get("phone_ip") or "").strip(),
+        "http_port": http_port,
+        "http_token": str(raw_device.get("http_token") or "").strip(),
+        "http_timeout_sec": http_timeout_sec,
         "serial": str(raw_device.get("serial") or "").strip(),
         "adb_path": str(raw_device.get("adb_path") or "adb").strip() or "adb",
         "screenshot_method": screenshot_method,

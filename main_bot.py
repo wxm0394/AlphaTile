@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from config_loader import load_config, normalize_config
-from device_controller import DeviceController
+from device_controller import DeviceController, create_device_controller
 from frame_stabilizer import FrameStabilizer
 from logic_solver import LogicSolver
 from safety_guard import SafetyGuard
@@ -47,7 +47,7 @@ class BotLoop:
         raw_cfg = config if config is not None else load_config(config_path)
         self.config = normalize_config(raw_cfg)
 
-        self.controller = controller if controller is not None else DeviceController(self.config)
+        self.controller = controller if controller is not None else create_device_controller(self.config)
         self.vision = vision if vision is not None else VisionEngine(self.config)
         solver_cfg = self.config["solver"]
         self.solver = (
@@ -108,10 +108,11 @@ class BotLoop:
         self.stats["start_time"] = time.time()
 
         try:
-            target_backend = backend or self.config["device"]["stream_backend"]
+            transport = self.config["device"]["transport"]
+            target_backend = "http" if transport == "http" else (backend or self.config["device"]["stream_backend"])
             print(
-                f"[System] Starting video stream (backend={target_backend}, fps={fps:g}, "
-                f"stabilizer={self.fsm.stabilizer.enabled}, vlm={self.fsm.vlm_client.enabled})..."
+                f"[System] Starting video stream (transport={transport}, backend={target_backend}, "
+                f"fps={fps:g}, stabilizer={self.fsm.stabilizer.enabled}, vlm={self.fsm.vlm_client.enabled})..."
             )
             for frame in self.controller.iter_video_frames(fps=fps, backend=backend):
                 state = self._process_frame(frame)
@@ -187,6 +188,31 @@ def main() -> None:
         action="store_true",
         help="Disable FrameStabilizer settling gate and use fixed post_swipe_wait",
     )
+    parser.add_argument(
+        "--transport",
+        type=str,
+        choices=["adb", "http"],
+        default=None,
+        help="Override device.transport (adb or http wireless APK bridge)",
+    )
+    parser.add_argument(
+        "--phone-ip",
+        type=str,
+        default=None,
+        help="Override device.phone_ip when using --transport http",
+    )
+    parser.add_argument(
+        "--http-port",
+        type=int,
+        default=None,
+        help="Override device.http_port (default 8765)",
+    )
+    parser.add_argument(
+        "--http-token",
+        type=str,
+        default=None,
+        help="Override device.http_token pairing token",
+    )
 
     args = parser.parse_args()
     if args.fps <= 0:
@@ -198,6 +224,14 @@ def main() -> None:
             cfg["vlm"]["enabled"] = True
         if args.no_stabilizer:
             cfg["stabilizer"]["enabled"] = False
+        if args.transport is not None:
+            cfg["device"]["transport"] = args.transport
+        if args.phone_ip is not None:
+            cfg["device"]["phone_ip"] = args.phone_ip
+        if args.http_port is not None:
+            cfg["device"]["http_port"] = args.http_port
+        if args.http_token is not None:
+            cfg["device"]["http_token"] = args.http_token
         bot = BotLoop(config=cfg)
         bot.run(fps=args.fps, backend=args.backend)
     except Exception as e:

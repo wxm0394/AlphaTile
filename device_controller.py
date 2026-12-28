@@ -23,6 +23,7 @@ __all__ = [
     "ScrcpyFrameSource",
     "AdbScreencapFrameSource",
     "DeviceController",
+    "create_device_controller",
     "load_config",
 ]
 
@@ -447,3 +448,18 @@ class DeviceController:
     def press_back(self) -> None:
         """Simulate pressing the Android system Back key via uiautomator2."""
         self.d.press("back")
+
+
+def create_device_controller(
+    config: dict[str, Any] | None = None,
+    config_path: str | Path = "config.json",
+) -> Any:
+    """Instantiate DeviceController (ADB) or HttpDeviceController (LAN APK bridge)."""
+    raw_cfg = config if config is not None else load_config(config_path)
+    normalized = normalize_config(raw_cfg)
+    transport = normalized["device"]["transport"]
+    if transport == "http":
+        from http_device_controller import HttpDeviceController
+
+        return HttpDeviceController(normalized)
+    return DeviceController(normalized)
