@@ -3,3 +3,12 @@ __pycache__/
 *.pyc
 debug_output/
 .DS_Store
+
+# Offline training artifacts
+runs/
+
+# APK analysis & decompile outputs
+extracted_apk/
+jadx_output/
+plugin_jadx/
+*.apk

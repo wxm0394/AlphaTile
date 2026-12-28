@@ -28,7 +28,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Foreground MediaProjection service (Android 10-14+ compliant) that continuously
- * caches the latest JPEG frame and hosts the LAN ControlServer.
+ * caches the latest JPEG frame, hosts the LAN ControlServer, and pushes high-FPS
+ * binary JPEG frames to connected WebSocket clients via FrameStreamServer.
  */
 class ScreenCaptureService : Service(), ImageReader.OnImageAvailableListener {
 
@@ -56,6 +57,7 @@ class ScreenCaptureService : Service(), ImageReader.OnImageAvailableListener {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
     private var controlServer: ControlServer? = null
+    private var frameStreamServer: FrameStreamServer? = null
 
     private val latestJpeg = AtomicReference<ByteArray?>(null)
 
@@ -141,6 +143,14 @@ class ScreenCaptureService : Service(), ImageReader.OnImageAvailableListener {
         )
         server.start()
         controlServer = server
+
+        val wsServer = FrameStreamServer(
+            port = port + 1,
+            expectedToken = token
+        )
+        wsServer.start()
+        frameStreamServer = wsServer
+
         isRunning = true
 
         return START_STICKY
@@ -188,7 +198,9 @@ class ScreenCaptureService : Service(), ImageReader.OnImageAvailableListener {
             try {
                 val out = ByteArrayOutputStream()
                 bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-                latestJpeg.set(out.toByteArray())
+                val jpegBytes = out.toByteArray()
+                latestJpeg.set(jpegBytes)
+                frameStreamServer?.broadcastFrame(jpegBytes)
             } finally {
                 bmp.recycle()
             }
@@ -250,6 +262,12 @@ class ScreenCaptureService : Service(), ImageReader.OnImageAvailableListener {
         isRunning = false
         controlServer?.stop()
         controlServer = null
+
+        try {
+            frameStreamServer?.stop()
+        } catch (_: Exception) {
+        }
+        frameStreamServer = null
 
         virtualDisplay?.release()
         virtualDisplay = null

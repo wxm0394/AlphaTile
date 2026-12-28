@@ -9,3 +9,14 @@ requests>=2.31.0
 # For now, keep the project on adbutils>=2.8.0 and use the legacy screenshot path.
 # To enable Scrcpy streaming, run:
 #   python -m pip install "adbutils<2.0.0,>=1.0.8" "av<11.0.0,>=9.0.0" "loguru<0.8,>=0.7.2" pyscrcpy==1.0.1
+
+# OCR and UI dependencies
+rapidocr-onnxruntime>=1.2.3
+opencv-python-headless>=4.8
+
+# MCP server (mcp_server.py) — exposes match-three benchmark tools via FastMCP
+# Install with: pip install "mcp[cli]"
+mcp>=1.2.0
+
+# Prometheus metrics exporter
+prometheus-client>=0.17.0

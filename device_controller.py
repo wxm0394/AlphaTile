@@ -6,12 +6,14 @@ Board recognition and game logic live elsewhere.
 
 from __future__ import annotations
 
+import json
+import random
 import re
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Protocol
+from typing import Any, Callable, Iterator, List, Protocol, Tuple
 
 import cv2
 import numpy as np
@@ -241,6 +243,10 @@ class DeviceController:
                 ) from exc
             self.d = u2.connect(self.serial)
 
+        # Apply U2 performance settings if available
+        if hasattr(self.d, 'settings'):
+            self.d.settings['operation_delay'] = (0, 0)
+            self.d.settings['action_wait_timeout'] = 0.5
         self.screen_width, self.screen_height = self._read_screen_size()
 
         self._active_source: FrameSource | None = None
@@ -250,8 +256,69 @@ class DeviceController:
     def active_backend(self) -> str | None:
         return self._active_backend
 
+    # ─── private helpers ────────────────────────────────────────────────
+
+    def _ease_in_out(self, t: float) -> float:
+        """Quadratic ease-in-out: t in [0,1] -> [0,1] with slow start and end."""
+        if t < 0.0:
+            t = 0.0
+        if t > 1.0:
+            t = 1.0
+        return 2 * t * t if t < 0.5 else 1 - pow(-2 * t + 2, 2) / 2
+
+    def _generate_bezier_curve(
+        self,
+        p0: Tuple[float, float],
+        p1: Tuple[float, float],
+        p2: Tuple[float, float],
+        num_points: int = 15,
+    ) -> List[Tuple[float, float]]:
+        """Generate a quadratic Bezier curve with num_points sampled points.
+
+        p0 = start, p1 = control, p2 = end
+        """
+        points: List[Tuple[float, float]] = []
+        for i in range(num_points + 1):
+            t = i / num_points
+            # Quadratic Bezier: B(t) = (1-t)^2 * P0 + 2*(1-t)*t * P1 + t^2 * P2
+            x = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t ** 2 * p2[0]
+            y = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t ** 2 * p2[1]
+            points.append((x, y))
+        return points
+
+    def _random_control_point(
+        self,
+        p0: Tuple[float, float],
+        p2: Tuple[float, float],
+        screen_width: int,
+        screen_height: int,
+    ) -> Tuple[float, float]:
+        """Generate a random control point with horizontal/vertical offset.
+
+        The control point is offset from the midpoint by a random amount
+        within ±30% of screen width (horizontal) and ±20% (vertical),
+        ensuring the curve has a natural arch.
+        """
+        mid_x = (p0[0] + p2[0]) / 2
+        mid_y = (p0[1] + p2[1]) / 2
+
+        offset_x = random.uniform(-screen_width * 0.3, screen_width * 0.3)
+        offset_y = random.uniform(-screen_height * 0.2, screen_height * 0.2)
+
+        # Clamp control point to reasonable area (avoid going off-screen)
+        cx = max(0, min(screen_width, mid_x + offset_x))
+        cy = max(0, min(screen_height, mid_y + offset_y))
+
+        return (cx, cy)
+
     def _pick_device(self) -> Any:
-        """Select by configured serial, or use the only online device."""
+        """Select by configured serial, or use the only online device.
+
+        If the configured serial is a wireless address (IP:port) that is not
+        currently online, attempt an automatic `adb connect` reconnection before
+        giving up. This removes the need to manually re-run `adb connect` after
+        the phone drops off the Wi-Fi network.
+        """
         try:
             devices = self.client.device_list()
         except Exception as exc:
@@ -260,6 +327,14 @@ class DeviceController:
             ) from exc
 
         if not devices:
+            # No device online. If we have a wireless serial configured, try to
+            # reconnect it automatically before failing.
+            if self.serial and (self.serial.startswith("192.168.") or ":" in self.serial):
+                if self._try_wireless_reconnect(self.serial):
+                    devices = self.client.device_list()
+                    for dev in devices:
+                        if dev.serial == self.serial:
+                            return dev
             raise RuntimeError(
                 "No online Android device found. Connect it and check `adb devices`."
             )
@@ -268,6 +343,14 @@ class DeviceController:
             for dev in devices:
                 if dev.serial == self.serial:
                     return dev
+            # Configured serial not online. If it looks like a wireless address,
+            # attempt an automatic reconnect.
+            if self.serial.startswith("192.168.") or ":" in self.serial:
+                if self._try_wireless_reconnect(self.serial):
+                    devices = self.client.device_list()
+                    for dev in devices:
+                        if dev.serial == self.serial:
+                            return dev
             online = ", ".join(dev.serial for dev in devices)
             raise RuntimeError(
                 f"Configured serial={self.serial!r} is not online. Online devices: {online}"
@@ -280,6 +363,16 @@ class DeviceController:
                 f"Online devices: {online}"
             )
         return devices[0]
+
+    def _try_wireless_reconnect(self, address: str) -> bool:
+        """Attempt `adb connect` to a wireless address. Returns True on success."""
+        try:
+            cmd = [self.adb_path, "connect", address]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            out = (proc.stdout or "").lower()
+            return "connected" in out or "already connected" in out
+        except Exception:
+            return False
 
     def _adb_base_cmd(self) -> list[str]:
         cmd = [self.adb_path]
@@ -434,12 +527,9 @@ class DeviceController:
         y2: int | float,
         duration: int = 120,
     ) -> None:
-        """Simulate a swipe through the uiautomator2 input driver.
-
-        Duration is supplied in milliseconds and converted to seconds for u2.
-        """
-        sx, sy, ex, ey = (int(x1), int(y1), int(x2), int(y2))
-        self.d.swipe(sx, sy, ex, ey, duration=duration / 1000.0)
+        """Execute a swipe gesture using uiautomator2."""
+        duration_s = max(0.01, float(duration) / 1000.0)
+        self.d.swipe(int(x1), int(y1), int(x2), int(y2), duration_s)
 
     def tap(self, x: int | float, y: int | float) -> None:
         """Simulate a short tap through the uiautomator2 input driver."""
@@ -454,7 +544,8 @@ def create_device_controller(
     config: dict[str, Any] | None = None,
     config_path: str | Path = "config.json",
 ) -> Any:
-    """Instantiate DeviceController (ADB) or HttpDeviceController (LAN APK bridge)."""
+    """Instantiate DeviceController (ADB), HttpDeviceController (LAN APK bridge),
+    or HidDeviceController (ESP32-S3 hardware HID touch stick)."""
     raw_cfg = config if config is not None else load_config(config_path)
     normalized = normalize_config(raw_cfg)
     transport = normalized["device"]["transport"]
@@ -462,4 +553,12 @@ def create_device_controller(
         from http_device_controller import HttpDeviceController
 
         return HttpDeviceController(normalized)
+    if transport == "hid":
+        from hid_device_controller import HidDeviceController
+
+        return HidDeviceController(
+            config=normalized,
+            port_name=normalized["device"]["hid_port"],
+            baudrate=normalized["device"]["hid_baudrate"],
+        )
     return DeviceController(normalized)

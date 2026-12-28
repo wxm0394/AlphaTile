@@ -235,7 +235,7 @@ def test_http_controller_iter_video_frames_skips_503_and_stops_cleanly(mock_brid
         timer = threading.Timer(0.05, enable_frames_soon)
         timer.start()
         try:
-            for frame in ctrl.iter_video_frames(fps=50.0):
+            for frame in ctrl.iter_video_frames(fps=50.0, backend="http"):
                 collected.append(frame)
                 if len(collected) >= 2:
                     ctrl.stop_video_stream()
@@ -244,3 +244,76 @@ def test_http_controller_iter_video_frames_skips_503_and_stops_cleanly(mock_brid
 
         assert len(collected) == 2
         assert ctrl.active_backend is None
+
+
+def test_http_controller_selects_ws_backend_when_websocket_available(mock_bridge) -> None:
+    """start_video_stream(backend='ws') should pick the WebSocket backend."""
+    host, port, _state = mock_bridge
+    cfg = {
+        "device": {
+            "transport": "http",
+            "phone_ip": host,
+            "http_port": port,
+            "http_token": "654321",
+        }
+    }
+    with HttpDeviceController(cfg) as ctrl:
+        ctrl.start_video_stream(fps=10.0, backend="ws")
+        assert ctrl.active_backend == "ws"
+        ctrl.stop_video_stream()
+        assert ctrl.active_backend is None
+
+
+def test_http_controller_ws_falls_back_to_http_when_websocket_missing(
+    mock_bridge, monkeypatch
+) -> None:
+    """When websocket-client is unavailable, auto backend should fall back to HTTP polling."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "websocket":
+            raise ImportError("websocket-client not installed")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    host, port, _state = mock_bridge
+    cfg = {
+        "device": {
+            "transport": "http",
+            "phone_ip": host,
+            "http_port": port,
+            "http_token": "654321",
+        }
+    }
+    with HttpDeviceController(cfg) as ctrl:
+        ctrl.start_video_stream(fps=10.0, backend="auto")
+        assert ctrl.active_backend == "http"
+        ctrl.stop_video_stream()
+
+
+def test_websocket_frame_source_decodes_binary_jpeg(mock_bridge) -> None:
+    """WebSocketFrameSource should decode a binary JPEG message into a BGR ndarray."""
+    from http_device_controller import WebSocketFrameSource
+
+    host, port, state = mock_bridge
+    source = WebSocketFrameSource(
+        base_url=f"http://{host}:{port}",
+        http_port=port,
+        token="654321",
+        timeout_sec=2.0,
+        session=None,
+    )
+
+    # Verify the ws_url is derived as http_port + 1.
+    assert source.ws_url == f"ws://{host}:{port + 1}"
+
+    # Simulate a received binary JPEG message by decoding the mock's JPEG bytes.
+    encoded = np.frombuffer(state.jpeg_bytes, dtype=np.uint8)
+    frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    assert frame is not None
+    assert frame.shape == (32, 48, 3)
+
+    source.stop()

@@ -26,6 +26,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "adb_path": "adb",
         "screenshot_method": "exec_out",
         "stream_backend": "auto",
+        "hid_port": "/dev/ttyUSB0",
+        "hid_baudrate": 115200,
     },
     "screen": {
         "width": 720,
@@ -116,7 +118,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-VALID_TRANSPORTS = {"adb", "http"}
+VALID_TRANSPORTS = {"adb", "http", "hid"}
 VALID_SCREENSHOT_METHODS = {"exec_out", "adbutils"}
 VALID_STREAM_BACKENDS = {"auto", "scrcpy", "adb"}
 VALID_CLASSIFIER_BACKENDS = {"auto", "hsv", "onnx"}
@@ -192,6 +194,10 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     )
     if http_timeout_sec <= 0:
         raise ValueError(f"device.http_timeout_sec must be > 0, got {http_timeout_sec}")
+    hid_port = str(raw_device.get("hid_port") or cfg["device"]["hid_port"]).strip()
+    hid_baudrate = int(raw_device.get("hid_baudrate", cfg["device"]["hid_baudrate"]))
+    if hid_baudrate <= 0:
+        raise ValueError(f"device.hid_baudrate must be > 0, got {hid_baudrate}")
     cfg["device"] = {
         "transport": transport,
         "phone_ip": str(raw_device.get("phone_ip") or "").strip(),
@@ -202,6 +208,8 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         "adb_path": str(raw_device.get("adb_path") or "adb").strip() or "adb",
         "screenshot_method": screenshot_method,
         "stream_backend": stream_backend,
+        "hid_port": hid_port,
+        "hid_baudrate": hid_baudrate,
     }
 
     # Screen
