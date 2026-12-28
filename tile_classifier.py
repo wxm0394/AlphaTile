@@ -297,13 +297,29 @@ class OnnxTileClassifier:
         if "class_ids" in meta and not self.class_ids:
             self.class_ids = [int(x) for x in meta["class_ids"]]
         if "input_size" in meta:
-            self.input_size = int(meta["input_size"])
+            input_size = int(meta["input_size"])
+            if input_size <= 0:
+                raise ValueError(f"input_size must be > 0, got {input_size}")
+            self.input_size = input_size
         if "center_crop_ratio" in meta:
-            self.center_crop_ratio = float(meta["center_crop_ratio"])
-        if "mean" in meta and len(meta["mean"]) == 3:
-            self.mean = np.array(meta["mean"], dtype=np.float32).reshape(1, 3, 1, 1)
-        if "std" in meta and len(meta["std"]) == 3:
-            self.std = np.array(meta["std"], dtype=np.float32).reshape(1, 3, 1, 1)
+            ratio = float(meta["center_crop_ratio"])
+            if not (0.0 < ratio <= 1.0):
+                raise ValueError(f"center_crop_ratio must be in (0, 1], got {ratio}")
+            self.center_crop_ratio = ratio
+        if "mean" in meta:
+            if len(meta["mean"]) != 3:
+                raise ValueError(f"mean must have length 3, got {len(meta['mean'])}")
+            mean_arr = np.array(meta["mean"], dtype=np.float32).reshape(1, 3, 1, 1)
+            if not np.all(np.isfinite(mean_arr)):
+                raise ValueError("mean must contain only finite values")
+            self.mean = mean_arr
+        if "std" in meta:
+            if len(meta["std"]) != 3:
+                raise ValueError(f"std must have length 3, got {len(meta['std'])}")
+            std_arr = np.array(meta["std"], dtype=np.float32).reshape(1, 3, 1, 1)
+            if not np.all(np.isfinite(std_arr)) or np.any(std_arr == 0.0):
+                raise ValueError("std must contain only finite non-zero values")
+            self.std = std_arr
 
     def _load_model(self, model_path: Path) -> None:
         if not model_path.is_file():
@@ -331,6 +347,10 @@ class OnnxTileClassifier:
         """Convert BGR tile crops into normalized NCHW float32 tensor."""
         batch = np.empty((len(tiles), 3, self.input_size, self.input_size), dtype=np.float32)
         for idx, tile in enumerate(tiles):
+            if tile.ndim != 3 or tile.shape[2] != 3:
+                raise ValueError(
+                    f"Expected 3-channel BGR tile image, got shape {tile.shape}"
+                )
             cropped = center_crop(tile, self.center_crop_ratio)
             resized = cv2.resize(
                 cropped,
@@ -363,16 +383,25 @@ class OnnxTileClassifier:
                 f"Unexpected ONNX output shape {logits.shape} for batch size {len(tiles)}"
             )
 
-        probs = _softmax(logits)
+        is_probs = (
+            np.all(logits >= 0.0)
+            and np.all(logits <= 1.0)
+            and np.allclose(np.sum(logits, axis=1), 1.0, atol=1e-3)
+        )
+        probs = logits if is_probs else _softmax(logits)
         indices = np.argmax(probs, axis=1)
         confs = probs[np.arange(len(tiles)), indices]
 
         num_classes = logits.shape[1]
-        class_map = (
-            self.class_ids
-            if len(self.class_ids) == num_classes
-            else list(range(num_classes))
-        )
+        if self.class_ids:
+            if len(self.class_ids) != num_classes:
+                raise ValueError(
+                    f"class_ids length ({len(self.class_ids)}) does not match "
+                    f"model output classes ({num_classes})"
+                )
+            class_map = self.class_ids
+        else:
+            class_map = list(range(num_classes))
 
         results: list[tuple[int, float]] = []
         for cls_idx, conf in zip(indices, confs):

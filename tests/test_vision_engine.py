@@ -91,3 +91,52 @@ def test_grid_to_screen_out_of_bounds_raises() -> None:
     engine = VisionEngine({"board": {"grid_rows": 2, "grid_cols": 2}})
     with pytest.raises(ValueError, match="out of bounds"):
         engine.grid_to_screen(2, 0)
+
+
+def test_update_config_failure_does_not_pollute_original_state() -> None:
+    """A failing update_config must leave geometry, vision params, and classifier untouched."""
+    engine = VisionEngine(
+        {
+            "board": {
+                "grid_rows": 3,
+                "grid_cols": 4,
+                "board_top_left": [10, 20],
+                "board_bottom_right": [170, 140],
+            },
+            "vision": {"match_threshold": 0.72, "center_crop_ratio": 0.55},
+        }
+    )
+    # Snapshot the original state before the failing update.
+    orig_top_left = engine.top_left
+    orig_bottom_right = engine.bottom_right
+    orig_rows = engine.rows
+    orig_cols = engine.cols
+    orig_match = engine.match_threshold
+    orig_center = engine.center_ratio
+    orig_classifier = engine.classifier
+
+    # Switching to onnx with a missing model path must raise during classifier build.
+    with pytest.raises(FileNotFoundError, match="ONNX model file not found"):
+        engine.update_config(
+            {
+                "board": {
+                    "grid_rows": 5,
+                    "grid_cols": 5,
+                    "board_top_left": [0, 0],
+                    "board_bottom_right": [200, 200],
+                },
+                "vision": {
+                    "classifier_backend": "onnx",
+                    "onnx_model_path": "models/missing.onnx",
+                },
+            }
+        )
+
+    # Original state must be fully preserved (atomic update).
+    assert engine.top_left == orig_top_left
+    assert engine.bottom_right == orig_bottom_right
+    assert engine.rows == orig_rows
+    assert engine.cols == orig_cols
+    assert engine.match_threshold == pytest.approx(orig_match)
+    assert engine.center_ratio == pytest.approx(orig_center)
+    assert engine.classifier is orig_classifier

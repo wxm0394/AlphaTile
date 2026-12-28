@@ -111,6 +111,56 @@ def test_onnx_classifier_reads_meta_and_runs_batched_inference(tmp_path: Path) -
     assert matrix == [[11, 30], [91, 0]]
 
 
+def test_onnx_classifier_std_zero_raises_value_error(tmp_path: Path) -> None:
+    """std containing 0 must be rejected during metadata load (division-by-zero guard)."""
+    meta_path = tmp_path / "tile_classifier.meta.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "class_ids": [0, 1, 2],
+                "input_size": 32,
+                "center_crop_ratio": 0.8,
+                "mean": [0.5, 0.5, 0.5],
+                "std": [0.5, 0.0, 0.5],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="std"):
+        OnnxTileClassifier(
+            labels_path=meta_path,
+            inference_fn=lambda b: np.zeros((len(b), 3), dtype=np.float32),
+        )
+
+
+def test_onnx_classifier_class_ids_mismatch_raises_value_error() -> None:
+    """class_ids length not matching model output classes must raise, not silently remap."""
+    clf = OnnxTileClassifier(
+        class_ids=[0, 1, 2],  # 3 ids
+        input_size=24,
+        inference_fn=lambda b: np.zeros((len(b), 4), dtype=np.float32),  # 4 outputs
+    )
+    tile = np.full((24, 24, 3), 120, dtype=np.uint8)
+    with pytest.raises(ValueError, match="class_ids"):
+        clf.predict_batch([tile])
+
+
+def test_onnx_classifier_normalized_probs_not_double_softmaxed() -> None:
+    """Already-normalized probability outputs must not be softmaxed a second time."""
+    clf = OnnxTileClassifier(
+        class_ids=[0, 1, 2],
+        input_size=24,
+        inference_fn=lambda b: np.tile(
+            np.array([[0.7, 0.2, 0.1]], dtype=np.float32), (len(b), 1)
+        ),
+    )
+    tile = np.full((24, 24, 3), 120, dtype=np.uint8)
+    results = clf.predict_batch([tile])
+    # argmax stays class 0 and confidence stays ~0.7 (not re-softmaxed).
+    assert results[0][0] == 0
+    assert results[0][1] == pytest.approx(0.7, abs=1e-3)
+
+
 def test_vision_engine_auto_fallback_and_injected_onnx() -> None:
     # Auto falls back to HSV when onnx model file does not exist
     ve_auto = VisionEngine(

@@ -40,28 +40,36 @@ class VisionEngine:
         self._classifier: TileClassifier = HsvTemplateClassifier()
         self.update_config(config)
 
-    def _build_classifier(self) -> TileClassifier:
+    def _build_classifier(
+        self,
+        *,
+        backend: str,
+        onnx_model_path: str,
+        onnx_labels_path: str,
+        onnx_confidence_threshold: float,
+        match_threshold: float,
+        center_crop_ratio: float,
+    ) -> TileClassifier:
         if self._custom_classifier is not None:
             return self._custom_classifier
 
-        backend = self._classifier_backend
-        model_path = Path(self._onnx_model_path) if self._onnx_model_path else None
+        model_path = Path(onnx_model_path) if onnx_model_path else None
 
         if backend == "onnx":
             if model_path is None:
                 raise ValueError("vision.onnx_model_path must be set when classifier_backend='onnx'")
             return OnnxTileClassifier(
                 model_path=model_path,
-                labels_path=self._onnx_labels_path or None,
-                confidence_threshold=self._onnx_confidence_threshold,
+                labels_path=onnx_labels_path or None,
+                confidence_threshold=onnx_confidence_threshold,
             )
 
         if backend == "auto" and model_path is not None and model_path.is_file():
             try:
                 return OnnxTileClassifier(
                     model_path=model_path,
-                    labels_path=self._onnx_labels_path or None,
-                    confidence_threshold=self._onnx_confidence_threshold,
+                    labels_path=onnx_labels_path or None,
+                    confidence_threshold=onnx_confidence_threshold,
                 )
             except Exception as exc:
                 print(
@@ -70,29 +78,37 @@ class VisionEngine:
                 )
 
         return HsvTemplateClassifier(
-            match_threshold=self._match_threshold,
-            center_crop_ratio=self._center_ratio,
+            match_threshold=match_threshold,
+            center_crop_ratio=center_crop_ratio,
         )
 
     def update_config(self, config: dict[str, Any]) -> None:
-        """Replace configuration, validating board geometry and vision settings."""
+        """Atomically replace configuration after validating geometry and classifier."""
         normalized = normalize_config(config)
         board = normalized["board"]
-        self.top_left = (board["board_top_left"][0], board["board_top_left"][1])
-        self.bottom_right = (board["board_bottom_right"][0], board["board_bottom_right"][1])
-        self.rows = int(board["grid_rows"])
-        self.cols = int(board["grid_cols"])
-
-        self._cell_width = (self.bottom_right[0] - self.top_left[0]) / self.cols
-        self._cell_height = (self.bottom_right[1] - self.top_left[1]) / self.rows
+        top_left = (board["board_top_left"][0], board["board_top_left"][1])
+        bottom_right = (board["board_bottom_right"][0], board["board_bottom_right"][1])
+        rows = int(board["grid_rows"])
+        cols = int(board["grid_cols"])
+        cell_width = (bottom_right[0] - top_left[0]) / cols
+        cell_height = (bottom_right[1] - top_left[1]) / rows
 
         vision_cfg = normalized["vision"]
-        self._match_threshold = float(vision_cfg["match_threshold"])
-        self._center_ratio = float(vision_cfg["center_crop_ratio"])
-        self._classifier_backend = str(vision_cfg["classifier_backend"])
-        self._onnx_model_path = str(vision_cfg["onnx_model_path"])
-        self._onnx_labels_path = str(vision_cfg["onnx_labels_path"])
-        self._onnx_confidence_threshold = float(vision_cfg["onnx_confidence_threshold"])
+        match_threshold = float(vision_cfg["match_threshold"])
+        center_ratio = float(vision_cfg["center_crop_ratio"])
+        classifier_backend = str(vision_cfg["classifier_backend"])
+        onnx_model_path = str(vision_cfg["onnx_model_path"])
+        onnx_labels_path = str(vision_cfg["onnx_labels_path"])
+        onnx_confidence_threshold = float(vision_cfg["onnx_confidence_threshold"])
+
+        new_classifier = self._build_classifier(
+            backend=classifier_backend,
+            onnx_model_path=onnx_model_path,
+            onnx_labels_path=onnx_labels_path,
+            onnx_confidence_threshold=onnx_confidence_threshold,
+            match_threshold=match_threshold,
+            center_crop_ratio=center_ratio,
+        )
 
         # Preserve already-loaded HSV histograms if staying on HSV backend
         prev_hists = (
@@ -100,9 +116,22 @@ class VisionEngine:
             if isinstance(self._classifier, HsvTemplateClassifier)
             else {}
         )
-        self._classifier = self._build_classifier()
-        if isinstance(self._classifier, HsvTemplateClassifier) and prev_hists:
-            self._classifier.template_histograms = prev_hists
+        if isinstance(new_classifier, HsvTemplateClassifier) and prev_hists:
+            new_classifier.template_histograms = prev_hists
+
+        self.top_left = top_left
+        self.bottom_right = bottom_right
+        self.rows = rows
+        self.cols = cols
+        self._cell_width = cell_width
+        self._cell_height = cell_height
+        self._match_threshold = match_threshold
+        self._center_ratio = center_ratio
+        self._classifier_backend = classifier_backend
+        self._onnx_model_path = onnx_model_path
+        self._onnx_labels_path = onnx_labels_path
+        self._onnx_confidence_threshold = onnx_confidence_threshold
+        self._classifier = new_classifier
 
     @property
     def classifier(self) -> TileClassifier:

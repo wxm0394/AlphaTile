@@ -112,6 +112,45 @@ def test_banned_moves_are_skipped() -> None:
     assert second == ((0, 2), (0, 3))
 
 
+def test_reverse_banned_moves_hit_blacklist() -> None:
+    """Banning a move in reverse order ((b, a)) must still match ((a, b))."""
+    board = [
+        [1, 1, 2, 1],
+        [3, 4, 5, 6],
+        [4, 5, 6, 3],
+        [2, 2, 3, 2],
+    ]
+    solver = LogicSolver(search_depth=1)
+    best = solver.find_best_move(board)
+    assert best == ((3, 2), (3, 3))
+
+    # Pass the reverse move ((3, 3), (3, 2)) in banned_moves
+    reverse_best = (((3, 3), (3, 2)))
+    second = solver.find_best_move(board, banned_moves={reverse_best})
+    assert second == ((0, 2), (0, 3))
+
+
+def test_evaluate_move_rejects_out_of_bounds_and_illegal_swaps() -> None:
+    """evaluate_move raises ValueError for out-of-bounds, returns 0 for illegal or non-adjacent moves."""
+    board = [
+        [1, 1, 2, 3],
+        [3, 4, 5, 6],
+        [4, 5, 6, 3],
+        [5, 6, 3, 4],
+    ]
+    solver = LogicSolver()
+
+    # Out of bounds -> raise ValueError
+    with pytest.raises(ValueError, match="out of bounds"):
+        solver.evaluate_move(board, ((0, 0), (4, 0)))
+
+    # Non-adjacent swap -> return 0
+    assert solver.evaluate_move(board, ((0, 0), (0, 2))) == 0
+
+    # Same color tile swap -> illegal swap -> return 0
+    assert solver.evaluate_move(board, ((0, 0), (0, 1))) == 0
+
+
 def test_non_rectangular_board_raises() -> None:
     with pytest.raises(ValueError, match="rectangular"):
         LogicSolver().find_best_move([[1, 2], [3]])

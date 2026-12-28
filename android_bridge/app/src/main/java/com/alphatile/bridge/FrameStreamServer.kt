@@ -1,10 +1,12 @@
 package com.alphatile.bridge
 
+import android.util.Log
 import org.java_websocket.WebSocket
 import org.java_websocket.handshake.ClientHandshake
 import org.java_websocket.server.WebSocketServer
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -18,20 +20,33 @@ class FrameStreamServer(
     private val expectedToken: String
 ) : WebSocketServer(InetSocketAddress(port)) {
 
+    companion object {
+        private const val TAG = "FrameStreamServer"
+        private const val MAX_CLIENTS = 4
+    }
+
+    init {
+        require(expectedToken.isNotBlank()) { "expectedToken must not be blank" }
+    }
+
     private val connectedClients = ConcurrentHashMap.newKeySet<WebSocket>()
 
     override fun onOpen(conn: WebSocket?, handshake: ClientHandshake?) {
         if (conn == null) return
 
-        if (expectedToken.isNotEmpty()) {
-            val tokenHeader = handshake?.getFieldValue("x-alphatile-token").orEmpty()
-            val descriptor = handshake?.resourceDescriptor.orEmpty()
-            val queryToken = extractQueryParam(descriptor, "token")
+        val tokenHeader = handshake?.getFieldValue("x-alphatile-token").orEmpty()
+        val descriptor = handshake?.resourceDescriptor.orEmpty()
+        val queryToken = extractQueryParam(descriptor, "token")
 
-            if (tokenHeader != expectedToken && queryToken != expectedToken) {
-                conn.close(4001, "Unauthorized: Token mismatch")
-                return
-            }
+        if (!constantTimeEquals(tokenHeader, expectedToken) &&
+            !constantTimeEquals(queryToken, expectedToken)
+        ) {
+            conn.close(4001, "Unauthorized: Token mismatch")
+            return
+        }
+        if (connectedClients.size >= MAX_CLIENTS) {
+            conn.close(4002, "Too many connected clients")
+            return
         }
 
         connectedClients.add(conn)
@@ -52,6 +67,7 @@ class FrameStreamServer(
     }
 
     override fun onError(conn: WebSocket?, ex: Exception?) {
+        Log.w(TAG, "WebSocket error (conn=${conn?.remoteSocketAddress})", ex)
         if (conn != null) {
             connectedClients.remove(conn)
         }
@@ -68,15 +84,24 @@ class FrameStreamServer(
         if (connectedClients.isEmpty()) return
         val buffer = ByteBuffer.wrap(jpegBytes)
         for (client in connectedClients) {
-            if (client.isOpen) {
-                try {
-                    client.send(buffer.duplicate())
-                } catch (_: Exception) {
-                    connectedClients.remove(client)
-                }
+            if (!client.isOpen) {
+                connectedClients.remove(client)
+                continue
+            }
+            try {
+                client.send(buffer.duplicate())
+            } catch (exc: Exception) {
+                Log.w(TAG, "Dropping client after send failure", exc)
+                connectedClients.remove(client)
             }
         }
     }
+
+    private fun constantTimeEquals(a: String, b: String): Boolean =
+        MessageDigest.isEqual(
+            a.toByteArray(Charsets.UTF_8),
+            b.toByteArray(Charsets.UTF_8)
+        )
 
     private fun extractQueryParam(descriptor: String, paramName: String): String {
         val qIdx = descriptor.indexOf('?')

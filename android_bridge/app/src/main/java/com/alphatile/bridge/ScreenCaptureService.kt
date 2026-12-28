@@ -21,6 +21,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import java.io.ByteArrayOutputStream
@@ -45,18 +46,21 @@ class ScreenCaptureService : Service(), ImageReader.OnImageAvailableListener {
         private const val NOTIFICATION_ID = 1001
         private const val DEFAULT_PORT = 8765
         private const val JPEG_QUALITY = 85
+        private const val TAG = "ScreenCaptureService"
 
         @Volatile
         var isRunning: Boolean = false
             private set
     }
 
+    private val lifecycleLock = Any()
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
     private var controlServer: ControlServer? = null
+    @Volatile
     private var frameStreamServer: FrameStreamServer? = null
 
     private val latestJpeg = AtomicReference<ByteArray?>(null)
@@ -94,6 +98,11 @@ class ScreenCaptureService : Service(), ImageReader.OnImageAvailableListener {
 
         val port = intent?.getIntExtra(EXTRA_PORT, DEFAULT_PORT) ?: DEFAULT_PORT
         val token = intent?.getStringExtra(EXTRA_TOKEN).orEmpty()
+        if (token.isBlank()) {
+            Log.e(TAG, "Refusing to start bridge without a non-blank pairing token")
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         // Android 10-14+ mandatory: enter foreground with mediaProjection type BEFORE getMediaProjection().
         ensureNotificationChannel()
@@ -110,50 +119,56 @@ class ScreenCaptureService : Service(), ImageReader.OnImageAvailableListener {
 
         stopCaptureAndServer()
 
-        val thread = HandlerThread("AlphaTileCapture").apply { start() }
-        val handler = Handler(thread.looper)
-        captureThread = thread
-        captureHandler = handler
+        try {
+            synchronized(lifecycleLock) {
+                val thread = HandlerThread("AlphaTileCapture").apply { start() }
+                val handler = Handler(thread.looper)
+                captureThread = thread
+                captureHandler = handler
 
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val mp = mpm.getMediaProjection(resultCode, resultData)
-            ?: run {
-                stopSelf()
-                return START_NOT_STICKY
+                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val mp = mpm.getMediaProjection(resultCode, resultData)
+                    ?: throw IllegalStateException("MediaProjectionManager returned null")
+
+                // Android 14+ mandatory: register callback BEFORE createVirtualDisplay().
+                mp.registerCallback(
+                    object : MediaProjection.Callback() {
+                        override fun onStop() {
+                            stopCaptureAndServer()
+                            stopSelf()
+                        }
+                    },
+                    handler
+                )
+
+                mediaProjection = mp
+                startVirtualDisplay(mp, handler)
+
+                val server = ControlServer(
+                    port = port,
+                    expectedToken = token,
+                    captureService = this
+                )
+                server.start()
+                controlServer = server
+
+                val wsServer = FrameStreamServer(
+                    port = port + 1,
+                    expectedToken = token
+                )
+                wsServer.start()
+                frameStreamServer = wsServer
+
+                isRunning = true
             }
+        } catch (exc: Exception) {
+            Log.e(TAG, "Failed to start ScreenCaptureService", exc)
+            stopCaptureAndServer()
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
-        // Android 14+ mandatory: register callback BEFORE createVirtualDisplay().
-        mp.registerCallback(
-            object : MediaProjection.Callback() {
-                override fun onStop() {
-                    stopCaptureAndServer()
-                    stopSelf()
-                }
-            },
-            handler
-        )
-
-        mediaProjection = mp
-        startVirtualDisplay(mp, handler)
-
-        val server = ControlServer(
-            port = port,
-            expectedToken = token,
-            captureService = this
-        )
-        server.start()
-        controlServer = server
-
-        val wsServer = FrameStreamServer(
-            port = port + 1,
-            expectedToken = token
-        )
-        wsServer.start()
-        frameStreamServer = wsServer
-
-        isRunning = true
-
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun startVirtualDisplay(mp: MediaProjection, handler: Handler) {
@@ -204,8 +219,8 @@ class ScreenCaptureService : Service(), ImageReader.OnImageAvailableListener {
             } finally {
                 bmp.recycle()
             }
-        } catch (_: Throwable) {
-            // Drop corrupted transient frames safely.
+        } catch (exc: Exception) {
+            Log.w(TAG, "Dropped transient frame", exc)
         } finally {
             image.close()
         }
@@ -259,30 +274,47 @@ class ScreenCaptureService : Service(), ImageReader.OnImageAvailableListener {
     }
 
     private fun stopCaptureAndServer() {
-        isRunning = false
-        controlServer?.stop()
-        controlServer = null
+        val localControl: ControlServer?
+        val localWs: FrameStreamServer?
+        val localDisplay: VirtualDisplay?
+        val localReader: ImageReader?
+        val localProjection: MediaProjection?
+        val localThread: HandlerThread?
+
+        synchronized(lifecycleLock) {
+            isRunning = false
+            localControl = controlServer
+            controlServer = null
+            localWs = frameStreamServer
+            frameStreamServer = null
+            localDisplay = virtualDisplay
+            virtualDisplay = null
+            localReader = imageReader
+            imageReader = null
+            localProjection = mediaProjection
+            mediaProjection = null
+            localThread = captureThread
+            captureThread = null
+            captureHandler = null
+            latestJpeg.set(null)
+        }
 
         try {
-            frameStreamServer?.stop()
-        } catch (_: Exception) {
+            localControl?.stop()
+        } catch (exc: Exception) {
+            Log.w(TAG, "Error stopping ControlServer", exc)
         }
-        frameStreamServer = null
+        try {
+            localWs?.stop()
+        } catch (exc: Exception) {
+            Log.w(TAG, "Error stopping FrameStreamServer", exc)
+        }
 
-        virtualDisplay?.release()
-        virtualDisplay = null
-
-        imageReader?.setOnImageAvailableListener(null, null)
-        imageReader?.close()
-        imageReader = null
-
-        mediaProjection?.stop()
-        mediaProjection = null
-
-        captureThread?.quitSafely()
-        captureThread = null
-        captureHandler = null
-        latestJpeg.set(null)
+        localDisplay?.release()
+        localReader?.setOnImageAvailableListener(null, null)
+        localReader?.close()
+        localProjection?.stop()
+        localThread?.quitSafely()
     }
 
     override fun onDestroy() {

@@ -1,8 +1,11 @@
 package com.alphatile.bridge
 
+import android.util.Log
 import fi.iki.elonen.NanoHTTPD
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.security.MessageDigest
 
 /**
  * Lightweight LAN HTTP control bridge exposing screenshot, touch gestures,
@@ -14,12 +17,19 @@ class ControlServer(
     private val captureService: ScreenCaptureService
 ) : NanoHTTPD(port) {
 
+    companion object {
+        private const val TAG = "ControlServer"
+        private const val MAX_DURATION_MS = 5000L
+    }
+
+    init {
+        require(expectedToken.isNotBlank()) { "expectedToken must not be blank" }
+    }
+
     override fun serve(session: IHTTPSession): Response {
-        if (expectedToken.isNotEmpty()) {
-            val tokenHeader = session.headers["x-alphatile-token"].orEmpty()
-            if (tokenHeader != expectedToken) {
-                return jsonResponse(Response.Status.UNAUTHORIZED, """{"error":"unauthorized"}""")
-            }
+        val tokenHeader = session.headers["x-alphatile-token"].orEmpty()
+        if (!constantTimeEquals(tokenHeader, expectedToken)) {
+            return jsonResponse(Response.Status.UNAUTHORIZED, """{"error":"unauthorized"}""")
         }
 
         return try {
@@ -33,9 +43,13 @@ class ControlServer(
                 "/ui_tree" -> handleUiTree(session)
                 else -> jsonResponse(Response.Status.NOT_FOUND, """{"error":"not found"}""")
             }
+        } catch (exc: JSONException) {
+            jsonResponse(Response.Status.BAD_REQUEST, """{"error":"invalid json body"}""")
+        } catch (exc: IllegalArgumentException) {
+            jsonResponse(Response.Status.BAD_REQUEST, """{"error":"invalid parameter"}""")
         } catch (exc: Exception) {
-            val msg = JSONObject.quote(exc.message ?: "internal error")
-            jsonResponse(Response.Status.INTERNAL_ERROR, """{"error":$msg}""")
+            Log.e(TAG, "Unhandled error for ${session.uri}", exc)
+            jsonResponse(Response.Status.INTERNAL_ERROR, """{"error":"internal error"}""")
         }
     }
 
@@ -84,9 +98,9 @@ class ControlServer(
                 """{"error":"accessibility service not enabled"}"""
             )
         val body = readJsonBody(session)
-        val x = body.getDouble("x").toFloat()
-        val y = body.getDouble("y").toFloat()
-        val duration = body.optLong("duration", 50L)
+        val x = requireFiniteFloat(body, "x")
+        val y = requireFiniteFloat(body, "y")
+        val duration = requireDuration(body, 50L)
         val ok = gesture.tapSync(x, y, duration)
         return jsonResponse(Response.Status.OK, """{"status":"ok","handled":$ok}""")
     }
@@ -99,11 +113,11 @@ class ControlServer(
                 """{"error":"accessibility service not enabled"}"""
             )
         val body = readJsonBody(session)
-        val x1 = body.getDouble("x1").toFloat()
-        val y1 = body.getDouble("y1").toFloat()
-        val x2 = body.getDouble("x2").toFloat()
-        val y2 = body.getDouble("y2").toFloat()
-        val duration = body.optLong("duration", 120L)
+        val x1 = requireFiniteFloat(body, "x1")
+        val y1 = requireFiniteFloat(body, "y1")
+        val x2 = requireFiniteFloat(body, "x2")
+        val y2 = requireFiniteFloat(body, "y2")
+        val duration = requireDuration(body, 120L)
         val ok = gesture.swipeSync(x1, y1, x2, y2, duration)
         return jsonResponse(Response.Status.OK, """{"status":"ok","handled":$ok}""")
     }
@@ -122,7 +136,10 @@ class ControlServer(
     private fun handleUiTree(session: IHTTPSession): Response {
         if (session.method != Method.GET) return methodNotAllowed()
         val gesture = GestureAccessibilityService.getInstance()
-            ?: return jsonResponse(Response.Status.OK, "[]")
+            ?: return jsonResponse(
+                Response.Status.SERVICE_UNAVAILABLE,
+                """{"error":"accessibility service not enabled"}"""
+            )
         return jsonResponse(Response.Status.OK, gesture.dumpUiTree())
     }
 
@@ -132,6 +149,26 @@ class ControlServer(
         val raw = files["postData"] ?: "{}"
         return JSONObject(raw)
     }
+
+    private fun requireFiniteFloat(body: JSONObject, key: String): Float {
+        val value = body.getDouble(key).toFloat()
+        require(value.isFinite() && value >= 0f) { "$key must be finite and non-negative" }
+        return value
+    }
+
+    private fun requireDuration(body: JSONObject, defaultMs: Long): Long {
+        val duration = body.optLong("duration", defaultMs)
+        require(duration in 1L..MAX_DURATION_MS) {
+            "duration must be in 1..$MAX_DURATION_MS"
+        }
+        return duration
+    }
+
+    private fun constantTimeEquals(a: String, b: String): Boolean =
+        MessageDigest.isEqual(
+            a.toByteArray(Charsets.UTF_8),
+            b.toByteArray(Charsets.UTF_8)
+        )
 
     private fun methodNotAllowed(): Response =
         jsonResponse(Response.Status.METHOD_NOT_ALLOWED, """{"error":"method not allowed"}""")

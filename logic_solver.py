@@ -434,6 +434,11 @@ class LogicSolver:
             return False
         return True
 
+    @staticmethod
+    def _normalize_move(move: Move) -> Move:
+        a, b = move
+        return (a, b) if a <= b else (b, a)
+
     def _candidate_moves(
         self,
         board: np.ndarray,
@@ -441,6 +446,7 @@ class LogicSolver:
     ) -> list[tuple[Move, int, np.ndarray, tuple[int, int]]]:
         """Evaluate all legal 1-ply moves (+ natural cascades) on ``board``."""
         rows, cols = board.shape
+        normalized_banned = {self._normalize_move(m) for m in banned}
         candidates: list[tuple[Move, int, np.ndarray, tuple[int, int]]] = []
         for r in range(rows):
             for c in range(cols):
@@ -448,7 +454,7 @@ class LogicSolver:
                     if nr >= rows or nc >= cols:
                         continue
                     move: Move = ((r, c), (nr, nc))
-                    if move in banned:
+                    if self._normalize_move(move) in normalized_banned:
                         continue
                     if not self._is_legal_swap(int(board[r, c]), int(board[nr, nc])):
                         continue
@@ -480,7 +486,17 @@ class LogicSolver:
 
     def evaluate_move(self, board_matrix: Board, move: Move) -> int:
         """Return full heuristic score (ply-1 + cascades + optional ply-2 lookahead)."""
+        rows, cols = self._validate_board(board_matrix)
+        if rows == 0 or cols == 0:
+            return 0
+        (r1, c1), (r2, c2) = move
+        if not (0 <= r1 < rows and 0 <= c1 < cols and 0 <= r2 < rows and 0 <= c2 < cols):
+            raise ValueError(f"Move {move} out of bounds for {rows}x{cols} board")
+        if abs(r1 - r2) + abs(c1 - c2) != 1:
+            return 0
         board = np.array(board_matrix, dtype=int)
+        if not self._is_legal_swap(int(board[r1, c1]), int(board[r2, c2])):
+            return 0
         ply1_score, settled, _waves = self.simulate_move_with_cascades(board, move)
         if ply1_score == 0:
             return 0
@@ -500,7 +516,7 @@ class LogicSolver:
             return None
 
         board = np.array(board_matrix, dtype=int)
-        banned = banned_moves or set()
+        banned = {self._normalize_move(m) for m in banned_moves} if banned_moves else set()
         candidates = self._candidate_moves(board, banned)
         if not candidates:
             return None
