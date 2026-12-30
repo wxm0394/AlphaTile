@@ -1,78 +1,50 @@
-# 天天爱消除云游戏 APK 逆向工程计划
+# Cloud-Game APK Reverse Engineering Plan
 
-## 当前基线
+## Current Baseline
 
-目标文件：`天天爱消除云游戏_4.7.1.3029701_APKPure.apk`。已完成初步静态分析，结果记录在 [`apk_reverse_engineering_report.md`](apk_reverse_engineering_report.md)。现有证据表明它是腾讯云游戏启动器/容器，游戏画面和玩法很可能运行在远端；目前在主 APK 与 microclient 插件的已检查 Java/Smali 中没有找到本地三消棋盘或匹配算法。
+Target file: `天天爱消除云游戏_4.7.1.3029701_APKPure.apk`. Preliminary static findings are documented in [`apk_reverse_engineering_report.md`](apk_reverse_engineering_report.md). Evidence indicates this is a Tencent Cloud Gaming launcher/container whose gameplay executes remotely; no local Match-3 board or matching algorithm was found in inspected Java/Smali sources.
 
-本计划以确认这一边界、理解容器和云游戏客户端的行为为目标，不预设能够从该 APK 还原游戏服务端规则。仅在自有或明确授权的测试账号、设备和网络环境内开展；不包含绕过登录、完整性校验、反作弊、支付或服务端授权的步骤。
+This plan aims to confirm container boundaries and understand cloud-client behavior strictly within owned or explicitly authorized test accounts, devices, and networks—excluding any steps to bypass login, integrity checks, anti-cheat, payments, or server authorization.
 
-## 分阶段执行
+## Phased Execution
 
-### 阶段 1：证据保全与基线
-- 记录原 APK、内嵌插件 APK、关键 native 库的 SHA-256、文件大小和签名证书信息。
-- 保存工具版本、解包命令、时间戳和目录清单，保证之后能复核分析结果。
-- 将原始文件与解包/反编译产物分开存放，不修改原始 APK。
+### Phase 1: Evidence Preservation & Baseline
+- Record SHA-256 hashes, file sizes, and signing certificate details for the main APK, embedded plugin APKs, and key native libraries.
+- Archive tool versions, unpack commands, timestamps, and directory manifests without modifying the original APK.
 
-**产出/验收**：有一份文件指纹清单；所有分析都能追溯到 APK 或具体插件文件。
+### Phase 2: Startup, Wrapper & Plugin Loading Chain
+- Trace Manifest Application, Activity, Service, Provider, and process declarations.
+- Map the invocation sequence from `MyWrapperProxyApplication` through `PrepareSecurefiles`, native entrypoints, host, loader, runtime, and microclient, labeling each finding as direct code evidence, config evidence, or unverified inference.
 
-### 阶段 2：启动、包装与插件装载链
-- 从 Manifest 的 Application、Activity、Service、Provider 和进程声明开始画启动链。
-- 对照 wrapper Java/Smali、`PrepareSecurefiles`、native 加载入口和插件配置，确认主应用到 host、loader、runtime、microclient 的调用顺序。
-- 对每一条结论标注证据类型：直接代码证据、配置证据或待验证推断。
+### Phase 3: Cloud-Gaming Feature Surface
+- Inspect login, game allocation, session lifecycle, network quality probing, WebRTC/video, input handling, and device telemetry modules.
+- Record field names and call graphs using redacted examples only (no real tokens or user data), keeping network probes distinct from security checks.
 
-**产出/验收**：启动/插件加载时序图，以及对应的类名、文件和关键方法索引。
+### Phase 4: Native & Integrity Static Inspection
+- Inventory native architectures, imports/exports, strings, and JNI bindings relevant to startup, signatures, and plugin verification.
+- Document evidence and limits without treating generic hook/crypto libraries or permissions as proof of anti-cheat; label unexamined native paths as unconfirmed.
 
-### 阶段 3：云游戏功能面梳理
-- 沿调用链检查登录、游戏配置/分配、会话生命周期、网络质量检测、视频/WebRTC、手柄/触摸输入和设备信息采集相关模块。
-- 记录数据对象字段、调用方/被调用方、触发时机和错误处理；敏感凭据只记录字段名称或脱敏示例，不导出真实 token、账号数据。
-- 区分网络质量检测与安全检测，避免仅依据类名或字符串作结论。
+### Phase 5: Authorized Runtime Observation
+- On an isolated test device/account, record normal installation, startup, session lifecycle, and connection metadata (redacted; no plaintext credentials or PII).
+- Compare runtime behavior against static code without tampering with requests, forging identity, or bypassing TLS/server validation. Remains pending unless authorized test conditions are met.
 
-**产出/验收**：模块关系图和接口/数据字段摘要；每个关键发现都能定位到源文件与方法。
+### Phase 6: Gameplay Boundary Determination
+- Confirm whether board state and matching logic reside solely on the remote server. If remote, stop treating the cloud container as a local game client and limit gameplay study to normal black-box screen observation.
 
-### 阶段 4：Native 与完整性行为静态检查
-- 对 native 库先做架构、导入/导出符号、字符串和 JNI 映射盘点，再选定与启动、签名、插件校验有关的入口进行静态跟踪。
-- 检查插件配置中的 hash、签名摘要 API、加载失败处理和错误日志，说明各机制的证据和局限。
-- 不把通用 hook 库、加密函数或敏感权限本身当作反作弊证据；未反编译的 native 路径一律标成未确认。
+### Phase 7: Report & Review
+- Update [`apk_reverse_engineering_report.md`](apk_reverse_engineering_report.md) with evidence citations, confidence levels, limitations, and open questions, removing any unsupported claims.
 
-**产出/验收**：native 库清单、关键 JNI/校验调用链，以及确认/未确认事项列表。
+## Recommended Priority
 
-### 阶段 5：授权运行时观察
-- 在隔离测试设备和测试账号上记录正常安装、启动、进入/退出游戏的行为与权限提示。
-- 观察进程、组件生命周期、连接目标域名/IP、连接协议与时间顺序；只采集必要的连接元数据，避免记录明文凭据或个人信息。
-- 通过正常 UI 操作观察屏幕流、输入响应、断线/重连和会话结束行为；不篡改请求、不伪造身份、不绕过证书或服务端校验。
-- 把运行时观察与静态代码逐项对照，未能复现或归因的行为标为假设。
+1. Complete Phase 1 fingerprint baseline.
+2. Complete Phase 2 startup/plugin loading chain.
+3. Complete Phase 3 cloud-gaming module call graph.
+4. Execute scoped Phase 4 native checks.
+5. Run Phase 5 only with an authorized isolated test environment.
+6. Finalize Phases 6 and 7.
 
-**前置条件**：明确授权、测试账号/设备、可隔离网络环境和合规的数据保存方式。若没有这些条件，本阶段保持待执行，不做真实账号流量采集。
+## Risks & Limitations
 
-**产出/验收**：脱敏运行记录、网络时序摘要和静态—动态证据对照表。
-
-### 阶段 6：游戏玩法边界判定
-- 依据本地资源、代码调用链和正常运行观察，确认棋盘状态与消除逻辑是否存在于客户端 APK、插件、动态加载资源或远端会话中。
-- 若玩法确实在远端，不继续将云游戏壳当作游戏逻辑客户端逆向；把游戏机制研究限定为对合法游戏画面和正常输入的黑盒观察，并明确结论只适用于观察到的版本/模式。
-- 不推断隐藏服务器算法、风控规则或未观察到的关卡数据。
-
-**产出/验收**：清晰的本地/远端职责边界，以及游戏玩法可研究范围说明。
-
-### 阶段 7：报告与复核
-- 更新 [`apk_reverse_engineering_report.md`](apk_reverse_engineering_report.md)，增加证据位置、置信度、复现条件、限制和未解决问题。
-- 复核所有安全/反作弊表述，删除没有证据支持的断言和规避建议。
-- 将计划状态标记为已完成、部分完成或因授权/环境受限而未执行。
-
-**产出/验收**：可复核、脱敏、明确区分事实与推论的最终报告。
-
-## 建议优先顺序
-
-1. 完成阶段 1 的哈希/签名清单。
-2. 完成阶段 2 的启动与插件装载链，先弄清楚容器结构。
-3. 完成阶段 3 的登录、流媒体、控制器和设备信息模块调用图。
-4. 以有限范围推进阶段 4；native 仅跟踪能回答具体问题的路径。
-5. 有授权测试环境时再做阶段 5；否则跳过并在报告注明。
-6. 根据阶段 2–5 的证据完成阶段 6 的边界判断，再整理阶段 7 报告。
-
-## 风险与限制
-
-- JADX 输出是反编译视图，不等于原始源码；个别方法可能反编译失败或被混淆。
-- 动态插件、native 代码和远端服务可能包含静态包中看不到的行为。
-- 云游戏容器中找到的设备信息或网络模块，不能单独证明用于游戏反作弊。
-- 静态分析未发现某类检测逻辑，不等于运行时或服务端不存在该逻辑。
-- 本计划不尝试修改客户端、绕过安全控制或自动化规避检测。
+- JADX output is a decompiled approximation; obfuscated or failed methods require Smali/DEX cross-checking.
+- Dynamically downloaded plugins, native binaries, and remote servers may exhibit behavior absent from static packages.
+- Absence of static evidence does not prove absence of runtime or server-side checks.
