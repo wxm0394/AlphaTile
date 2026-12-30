@@ -1,22 +1,22 @@
-# 天天爱消除全自动 AI 挂机脚本
+# AlphaTile — Automated Match-3 AI Bot
 
-基于 **Python + UIAutomator2 + 启发式搜索** 的《天天爱消除》全自动 AI 挂机脚本。通过计算机视觉识别棋盘状态，结合 AlphaGo 级启发式矩阵评分算法，实现智能决策与自动化操作。
+An automated Match-3 bot built with **Python + UIAutomator2 + Heuristic Search**. It recognizes the board via computer vision and selects high-value moves using an AlphaGo-inspired heuristic scoring matrix.
 
 ---
 
-## 🎯 核心特性
+## Core Features
 
-| 特性 | 说明 |
+| Feature | Description |
 |------|------|
-| **防误触过滤** | 基于模板匹配置信度阈值 + 棋盘有效格子比例双重校验，有效拒绝识别异常帧 |
-| **AlphaGo 级启发式矩阵评分** | 引入特效消除权重（5连/4连/T型/L型）+ 重力瀑布流权重（底部优先），让 AI 学会制造连击 |
-| **死循环黑名单机制** | 短期记忆记录无效交换，自动规避陷入同一无效走法的死循环 |
-| **人类化操作抖动** | 滑动时长、坐标、等待时间均引入随机抖动，规避风控检测 |
-| **模块化架构** | `DeviceController` / `VisionEngine` / `LogicSolver` 三层解耦，便于扩展与维护 |
+| **False-Trigger Filtering** | Dual verification via template-matching confidence thresholds and valid-tile ratio rejects anomalous frames |
+| **Heuristic Matrix Scoring** | Combines special-tile weights (5-in-a-row / 4-in-a-row / T-shape / L-shape) with bottom-heavy gravity cascade weights to chain combos |
+| **Loop Blacklist** | Short-term memory tracks ineffective swaps to prevent infinite retry loops |
+| **Humanized Input Jitter** | Randomizes swipe duration, coordinates, and post-move delays |
+| **Modular Architecture** | Clean 3-layer separation (`DeviceController` / `VisionEngine` / `LogicSolver`) |
 
 ---
 
-## 🏗️ 系统架构
+## System Architecture
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -27,79 +27,71 @@
 │  └──────┬────────┘  └──────┬────────┘  └────────┬─────────┘   │
 │         │                  │                  │               │
 │         ▼                  ▼                  ▼               │
-│  截图/滑动/点击      模板匹配/棋盘识别    启发式搜索/最优走法   │
+│  Capture/Swipe/Tap   Template Matching   Heuristic Search     │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 📦 环境依赖
+## Requirements
 
-| 依赖 | 版本要求 | 说明 |
+| Dependency | Version | Notes |
 |------|----------|------|
-| **Python** | 3.10+ (推荐 3.11/3.12) | 3.14 尚未正式发布，建议使用稳定版 |
-| **Android 设备** | Android 7.0+ | 需开启 USB 调试 |
-| **UIAutomator2** | >=3.0.0 | `pip install uiautomator2` |
-| **OpenCV** | >=4.8 | `pip install opencv-python` |
-| **NumPy** | >=1.24 | 矩阵运算核心依赖 |
-| **adbutils** | >=2.8.0 | ADB 封装库 |
-| **Scrcpy** | 可选 | 实时投屏/流式截图，需额外配置兼容版本 |
+| **Python** | 3.10+ (3.11/3.12 recommended) | Stable release recommended |
+| **Android Device** | Android 7.0+ | USB debugging enabled (or use `android_bridge`) |
+| **UIAutomator2** | `>=3.0.0` | `pip install uiautomator2` |
+| **OpenCV** | `>=4.8` | `pip install opencv-python` |
+| **NumPy** | `>=1.24` | Matrix operations |
+| **adbutils** | `>=2.8.0` | ADB wrapper |
+| **Scrcpy** | Optional | Streaming capture (requires separate compatible venv) |
 
-> ⚠️ **注意**：`pyscrcpy` 与 `adbutils>=2.8.0` 存在版本冲突。如需启用 Scrcpy 流式截图，请在独立虚拟环境中安装兼容版本：
+> **Note**: `pyscrcpy` conflicts with `adbutils>=2.8.0`. If you need Scrcpy streaming, install compatible pins in a separate virtual environment:
 > ```bash
 > pip install "adbutils<2.0.0,>=1.0.8" "av<11.0.0,>=9.0.0" "loguru<0.8,>=0.7.2" pyscrcpy==1.0.1
 > ```
 
 ---
 
-## 🚀 快速开始
+## Quick Start
 
-### 1. 克隆项目并安装依赖
-
+### 1. Clone & Install Dependencies
 ```bash
 git clone <your-repo-url>
 cd ttaxc
 pip install -r requirements.txt
 ```
 
-### 2. 连接 Android 设备（支持有线 / 纯无线挂机）
+### 2. Connect Android Device (Wired or Wireless)
 
-#### 选项 A：一键无线连接（免插线挂机）
-手机与电脑处于同一 Wi-Fi 时，无需一直插着数据线：
+#### Option A: One-Click Wireless Setup
+When phone and PC share the same Wi-Fi:
 ```bash
-# 插入 USB 运行一次无线初始化（自动识别手机 IP 并切换至无线 TCP/IP 模式）
+# Run once with USB connected to detect phone IP and switch to TCP/IP mode
 python wifi_setup.py
 
-# 听到提示后拔掉 USB 数据线，以后直接运行 main_bot.py 即可无线挂机！
+# Unplug USB when prompted, then run main_bot.py wirelessly
 ```
 
-#### 选项 B：普通 USB 调试连接
+#### Option B: Standard USB Debugging
 ```bash
-# 确保设备已通过 ADB 连接
 adb devices
-
-# 初始化 UIAutomator2 服务（首次运行需执行）
 python -m uiautomator2 init
 ```
 
-### 3. 准备模板库
-
-将游戏内各类方块的模板图片放入 `templates/` 目录，结构如下：
-
+### 3. Prepare Tile Templates
+Place tile templates under `templates/`:
 ```
 templates/
-├── 1/  # 方块类型 1
+├── 1/  # Tile type 1
 │   ├── template_1_row7_col2.png
 │   └── ...
-├── 2/  # 方块类型 2
+├── 2/  # Tile type 2
 │   └── ...
 └── ...
 ```
+> Use `tool_extract_tiles.py` to semi-automatically extract templates from screenshots.
 
-> 💡 可使用 `tool_extract_tiles.py` 从截图中半自动提取模板。
-
-### 4. 配置 `config.json`
-
+### 4. Configure `config.json`
 ```json
 {
   "device": {
@@ -123,86 +115,66 @@ templates/
 }
 ```
 
-### 5. 运行主程序
-
+### 5. Run
 ```bash
 python main_bot.py
 ```
 
-脚本将自动：
-1. 截图并识别棋盘矩阵
-2. 调用 `LogicSolver` 计算最优交换
-3. 通过 `DeviceController` 执行滑动操作
-4. 循环直到无合法走法或手动停止
-
 ---
 
-## 🧠 启发式评分详解
+## Heuristic Scoring Details
 
-`LogicSolver` 采用 **全局模拟 + 启发式评分** 策略，对每个合法交换进行虚拟模拟并打分：
+`LogicSolver` simulates every legal swap globally and scores outcomes:
 
-| 匹配类型 | 基础分 | 触发特效 |
+| Match Type | Base Score | Special Tile |
 |----------|--------|----------|
-| 5 连（直线） | **+1000** | 彩色炸弹 |
-| T 型 / L 型（相交） | **+500** | 炸弹/火箭 |
-| 4 连（直线） | **+300** | 火箭/导弹 |
-| 普通 3 连 | **+100** | 无 |
+| 5-in-a-row (line) | **+1000** | Color bomb |
+| T-shape / L-shape | **+500** | Bomb / Rocket |
+| 4-in-a-row (line) | **+300** | Rocket / Missile |
+| Standard 3-match | **+100** | None |
 
-**重力瀑布流权重（Bottom-heavy Weight）**：
+**Bottom-Heavy Gravity Weight**:
 ```
-score += row_index * 10  # 行号越大（越靠近底部），加分越高
+score += row_index * 10  # Higher row index (closer to bottom) gets bonus weight
 ```
-> 诱导 AI 优先消除底部方块，最大化物理掉落引发的连击概率。
-
-**决策流程**：
-1. 遍历所有相邻交换（横向 + 纵向）
-2. 过滤 `banned_moves` 黑名单
-3. 虚拟交换 → `_find_matches()` 全盘扫描 → `_calculate_total_score()`
-4. 选取 **Score 最高** 的走法，Score == 0 视为非法走法
 
 ---
 
-## 📁 项目结构
+## Project Structure
 
 ```
 ttaxc/
-├── main_bot.py           # 主循环入口
-├── logic_solver.py       # 核心 AI：启发式搜索与评分
-├── vision_engine.py      # 视觉引擎：模板匹配/棋盘识别
-├── device_controller.py  # 设备控制：截图/滑动/点击
-├── config.json           # 统一配置文件
-├── requirements.txt      # Python 依赖
-├── templates/            # 方块模板库
-├── debug_output/         # 调试截图输出
-├── test_phase*.py        # 单元测试
-├── auto_setup.py         # 自动化环境配置
-└── tool_extract_tiles.py # 模板提取工具
+├── main_bot.py           # Main loop entry point
+├── logic_solver.py       # Heuristic search & scoring AI
+├── vision_engine.py      # OpenCV template matching & board recognition
+├── device_controller.py  # Screen capture / swipe / tap abstraction
+├── config.json           # Unified configuration
+├── requirements.txt      # Python dependencies
+├── templates/            # Tile template library
+├── debug_output/         # Debug frame visualizations
+├── test_phase*.py        # Unit tests
+├── auto_setup.py         # Automated environment setup
+└── tool_extract_tiles.py # Template extraction helper
 ```
 
 ---
 
-## 🧪 测试与调试
+## Testing & Debugging
 
 ```bash
-# 运行逻辑求解器单元测试
 python test_phase3.py
-
-# 运行视觉引擎测试
 python test_phase1.py
 python test_phase2.py
-
-# 启用调试模式（config.json 中 "debug.enabled": true）
-# 将在 debug_output/ 保存每帧识别结果与决策可视化
 ```
 
 ---
 
-## ⚠️ 免责声明
+## Disclaimer
 
-> **本项目仅供技术研究与学习交流使用，请勿用于商业用途或破坏游戏平衡。使用本脚本可能违反游戏用户协议，导致账号封禁等风险，后果自负。**
+> **This project is strictly for technical research and educational purposes. Do not use it commercially or to disrupt game balance. Using automation scripts may violate game Terms of Service and risk account suspension.**
 
 ---
 
-## 📄 许可证
+## License
 
-MIT License - 详见 [LICENSE](LICENSE) 文件。
+MIT License — see [LICENSE](LICENSE).
